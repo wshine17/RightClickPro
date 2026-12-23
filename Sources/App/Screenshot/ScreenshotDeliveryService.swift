@@ -61,7 +61,7 @@ public final class ScreenshotDeliveryService: @unchecked Sendable {
             return ScreenshotDeliveryPlan(
                 shouldSaveToFolder: nil,
                 shouldCopy: true,
-                shouldRecordHistory: config.keepHistory,
+                shouldRecordHistory: false,
                 shouldShowSavePanel: false,
                 shouldPin: false
             )
@@ -70,7 +70,7 @@ public final class ScreenshotDeliveryService: @unchecked Sendable {
             return ScreenshotDeliveryPlan(
                 shouldSaveToFolder: nil,
                 shouldCopy: false,
-                shouldRecordHistory: config.keepHistory,
+                shouldRecordHistory: config.recordsHistory,
                 shouldShowSavePanel: true,
                 shouldPin: false
             )
@@ -79,7 +79,7 @@ public final class ScreenshotDeliveryService: @unchecked Sendable {
             return ScreenshotDeliveryPlan(
                 shouldSaveToFolder: nil,
                 shouldCopy: false,
-                shouldRecordHistory: config.keepHistory,
+                shouldRecordHistory: config.recordsHistory,
                 shouldShowSavePanel: false,
                 shouldPin: true
             )
@@ -88,7 +88,7 @@ public final class ScreenshotDeliveryService: @unchecked Sendable {
             return ScreenshotDeliveryPlan(
                 shouldSaveToFolder: folderURL,
                 shouldCopy: config.saveMode.shouldCopyToClipboard,
-                shouldRecordHistory: config.keepHistory,
+                shouldRecordHistory: config.recordsHistory,
                 shouldShowSavePanel: false,
                 shouldPin: false
             )
@@ -100,7 +100,7 @@ public final class ScreenshotDeliveryService: @unchecked Sendable {
             return ScreenshotDeliveryPlan(
                 shouldSaveToFolder: folder,
                 shouldCopy: config.saveMode.shouldCopyToClipboard,
-                shouldRecordHistory: config.keepHistory,
+                shouldRecordHistory: config.recordsHistory,
                 shouldShowSavePanel: false,
                 shouldPin: false
             )

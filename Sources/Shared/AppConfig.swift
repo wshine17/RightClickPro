@@ -121,7 +121,7 @@ public enum ScreenshotSaveMode: String, Codable, CaseIterable, Identifiable, Sen
 
     public var displayName: String {
         switch self {
-        case .copyOnly: return "仅复制到剪贴板（不自动落盘）"
+        case .copyOnly: return "仅复制到剪贴板（不保存文件或历史）"
         case .saveOnly: return "仅保存到指定文件夹（保留剪贴板）"
         case .saveAndCopy: return "保存到指定文件夹并复制"
         }
@@ -255,6 +255,8 @@ public struct ScreenshotConfig: Codable, Equatable, Sendable {
     public var autoCopyToClipboard: Bool
     public var delayedSeconds: Int
     public var keepHistory: Bool
+    /// Clipboard-only always wins over stale history settings from older releases.
+    public var recordsHistory: Bool { saveMode != .copyOnly && keepHistory }
     public var maxHistoryCount: Int
     /// 0 = never auto-delete by age, 7 = 7 days, 30 = 30 days.
     public var historyRetentionDays: Int
@@ -391,7 +393,7 @@ public struct ScreenshotConfig: Codable, Equatable, Sendable {
         self.playSound = try c.decodeIfPresent(Bool.self, forKey: .playSound) ?? false
         self.revealInFinderAfterSave = try c.decodeIfPresent(Bool.self, forKey: .revealInFinderAfterSave) ?? false
         self.delayedSeconds = try c.decodeIfPresent(Int.self, forKey: .delayedSeconds) ?? 3
-        self.keepHistory = try c.decodeIfPresent(Bool.self, forKey: .keepHistory) ?? false
+        self.keepHistory = saveMode == .copyOnly ? false : try c.decodeIfPresent(Bool.self, forKey: .keepHistory) ?? false
         self.maxHistoryCount = try c.decodeIfPresent(Int.self, forKey: .maxHistoryCount) ?? 20
         self.historyRetentionDays = try c.decodeIfPresent(Int.self, forKey: .historyRetentionDays) ?? 0
 
@@ -750,6 +752,7 @@ public enum AppConfigStore {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             var normalized = config
+            normalized.screenshot.keepHistory = config.screenshot.recordsHistory
             normalized.screenshot.autoCopyToClipboard = normalized.screenshot.copyWhenAutoSaving
             normalized.finder.confirmBeforeDelete = true
             let data = try encoder.encode(normalized)

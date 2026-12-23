@@ -113,111 +113,122 @@ public enum ScreenCaptureEngine {
         return CGDirectDisplayID(num.uint32Value)
     }
 
-    /// Captures all connected displays using ScreenCaptureKit (macOS 14+).
-    public static func captureAllDisplays(excludingWindowIDs: Set<CGWindowID> = []) async throws -> [CapturedDisplay] {
+    private struct Screen: Equatable {
+        let id: CGDirectDisplayID
+        let frame: CGRect
+        let scale: CGFloat
+    }
+
+    // Reuse display filters during a burst of captures. Never cache the desktop
+    // pixels or the z-order. Refresh immediately on display changes or failure.
+    @MainActor private static var cachedFilters: (screens: [Screen], until: TimeInterval, items: [CGDirectDisplayID: SCContentFilter])?
+
+    @MainActor
+    public static func captureAllDisplays() async throws -> [CapturedDisplay] {
         guard hasScreenRecordingPermission() else {
+            cachedFilters = nil
             requestScreenRecordingPermission()
             throw ScreenCaptureError.permissionDenied
         }
-
-        let content: SCShareableContent
-        do {
-            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        } catch {
-            throw ScreenCaptureError.captureFailed(error.localizedDescription)
+        let screens = NSScreen.screens.compactMap { screen -> Screen? in
+            guard let id = displayID(for: screen) else { return nil }
+            return Screen(id: id, frame: screen.frame, scale: screen.backingScaleFactor)
         }
-
-        guard !content.displays.isEmpty else {
-            throw ScreenCaptureError.noDisplaysFound
+        guard !screens.isEmpty else { throw ScreenCaptureError.noDisplaysFound }
+        if let cached = cachedFilters, cached.screens == screens,
+           cached.until > ProcessInfo.processInfo.systemUptime {
+            do { return try await capture(screens, filters: cached.items) }
+            catch { cachedFilters = nil }
         }
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        let own = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
+        var filters: [CGDirectDisplayID: SCContentFilter] = [:]
+        for screen in content.displays {
+            filters[screen.displayID] = SCContentFilter(display: screen, excludingApplications: own, exceptingWindows: [])
+        }
+        let result = try await capture(screens, filters: filters)
+        cachedFilters = (screens, ProcessInfo.processInfo.systemUptime + 12, filters)
+        return result
+    }
 
-        let screens = NSScreen.screens
-        let primaryH = primaryScreenHeight()
-        let ownPID = ProcessInfo.processInfo.processIdentifier
-        let excludedApps = content.applications.filter { $0.processID == ownPID }
-        let excludedWindows = content.windows.filter { excludingWindowIDs.contains($0.windowID) }
-
-        var results: [CapturedDisplay] = []
-
-        for scDisplay in content.displays {
-            let matchingScreen = screens.first { displayID(for: $0) == scDisplay.displayID }
-            let screenFrame: CGRect
-            let scale: CGFloat
-            if let screen = matchingScreen {
-                screenFrame = screen.frame
-                scale = screen.backingScaleFactor
-            } else {
-                screenFrame = CoordinateMath.quartzToAppKit(scDisplay.frame, primaryScreenHeight: primaryH)
-                scale = 2.0
+    private static func capture(_ screens: [Screen], filters: [CGDirectDisplayID: SCContentFilter]) async throws -> [CapturedDisplay] {
+        try await withThrowingTaskGroup(of: CapturedDisplay.self) { group in
+            for screen in screens {
+                guard let filter = filters[screen.id] else { continue }
+                group.addTask {
+                    let config = SCStreamConfiguration()
+                    config.width = max(1, Int((screen.frame.width * screen.scale).rounded()))
+                    config.height = max(1, Int((screen.frame.height * screen.scale).rounded()))
+                    config.showsCursor = false
+                    config.captureResolution = .best
+                    config.colorSpaceName = CGColorSpace.sRGB
+                    config.scalesToFit = false
+                    let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+                    return CapturedDisplay(displayID: screen.id, screenFrame: screen.frame,
+                        scale: CGFloat(image.width) / max(1, screen.frame.width), image: image)
+                }
             }
-
-            let filter = SCContentFilter(
-                display: scDisplay,
-                excludingApplications: excludedApps,
-                exceptingWindows: []
-            )
-            _ = excludedWindows // kept for clarity; excluding own app removes overlays
-
-            let config = SCStreamConfiguration()
-            let pixelW = max(1, Int((screenFrame.width * scale).rounded()))
-            let pixelH = max(1, Int((screenFrame.height * scale).rounded()))
-            config.width = pixelW
-            config.height = pixelH
-            config.showsCursor = false
-            config.captureResolution = .best
-            config.colorSpaceName = CGColorSpace.sRGB
-            config.scalesToFit = false
-
-            do {
-                let image = try await SCScreenshotManager.captureImage(
-                    contentFilter: filter,
-                    configuration: config
-                )
-                results.append(CapturedDisplay(
-                    displayID: scDisplay.displayID,
-                    screenFrame: screenFrame,
-                    scale: CGFloat(image.width) / max(1, screenFrame.width),
-                    image: image
-                ))
-            } catch {
-                throw ScreenCaptureError.captureFailed(error.localizedDescription)
-            }
+            var results: [CapturedDisplay] = []
+            for try await display in group { results.append(display) }
+            guard !results.isEmpty else { throw ScreenCaptureError.noDisplaysFound }
+            return screens.compactMap { screen in results.first { $0.displayID == screen.id } }
         }
-
-        return results
     }
 
     /// Returns on-screen visible window bounds in AppKit global coordinates, front-to-back.
-    public static func visibleWindowRects() -> [CGRect] {
+    public static func visibleWindowRects(primaryHeight: CGFloat) async -> [CGRect] {
         let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
         guard let infoList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
             return []
         }
 
-        let primaryH = primaryScreenHeight()
+        let primaryH = primaryHeight
         let ownPID = ProcessInfo.processInfo.processIdentifier
         var rects: [CGRect] = []
 
         for info in infoList {
-            guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0 else {
+            // Standard and floating windows, dialogs and popup menus. Ignore
+            // desktop, menu bar, cursor and screen-wide system overlay levels.
+            guard let layer = info[kCGWindowLayer as String] as? Int,
+                  (0...Int(CGWindowLevelForKey(.modalPanelWindow))).contains(layer)
+                    || layer == Int(CGWindowLevelForKey(.popUpMenuWindow)) else {
                 continue
             }
             if let pid = info[kCGWindowOwnerPID as String] as? pid_t, pid == ownPID {
                 continue
             }
-            if let alpha = info[kCGWindowAlpha as String] as? Double, alpha <= 0.01 {
+            if let alpha = info[kCGWindowAlpha as String] as? Double, alpha < 0.1 {
                 continue
             }
             guard let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
                   let quartzRect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
-                  quartzRect.width >= 40,
-                  quartzRect.height >= 40
+                  quartzRect.width >= 20,
+                  quartzRect.height >= 20
             else {
                 continue
             }
             rects.append(CoordinateMath.quartzToAppKit(quartzRect, primaryScreenHeight: primaryH))
         }
         return rects
+    }
+
+    /// Preserve WindowServer front-to-back order. Discard off-screen slivers
+    /// before hit testing and collapse duplicate frames from helper windows.
+    public static func localWindowRects(_ rects: [CGRect], screen: CGRect) -> [CGRect] {
+        var local: [CGRect] = []
+        for rect in rects {
+            let clipped = rect.intersection(screen)
+            guard !clipped.isNull, clipped.width >= 20, clipped.height >= 20 else { continue }
+            let item = clipped.offsetBy(dx: -screen.minX, dy: -screen.minY)
+            if !local.contains(item) { local.append(item) }
+        }
+        return local
+    }
+
+    public static func windowHit(at point: CGPoint, in rects: [CGRect], skipping current: CGRect? = nil) -> CGRect? {
+        let hits = rects.lazy.filter { $0.contains(point) }
+        guard let current else { return hits.first }
+        return hits.drop(while: { $0 != current }).dropFirst().first ?? hits.first
     }
 
     public static func playCaptureSound() {

@@ -113,10 +113,10 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         // Screenshot history
         ScreenshotHistoryStore.shared.load()
         let historyItems = ScreenshotHistoryStore.shared.items.prefix(8)
-        let historyTitle = config.keepHistory ? "最近截屏" : "最近截屏（已暂停记录）"
+        let historyTitle = config.recordsHistory ? "最近截屏" : "最近截屏（已暂停记录）"
         let historySub = NSMenu(title: historyTitle)
         if historyItems.isEmpty {
-            let empty = NSMenuItem(title: config.keepHistory ? "暂无记录" : "已关闭历史记录", action: nil, keyEquivalent: "")
+            let empty = NSMenuItem(title: config.recordsHistory ? "暂无记录" : "已关闭历史记录", action: nil, keyEquivalent: "")
             empty.isEnabled = false
             historySub.addItem(empty)
         } else {

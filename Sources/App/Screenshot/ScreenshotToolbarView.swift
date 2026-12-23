@@ -28,15 +28,18 @@ public final class ScreenshotToolbarView: NSVisualEffectView {
     private let showSaveAndCancel: Bool
     private let showPinButton: Bool
     private let confirmTitle: String
+    private let onScroll: (() -> Void)?
 
     public init(
         showSaveAndCancel: Bool = true,
         showPinButton: Bool = true,
-        confirmTitle: String = "完成"
+        confirmTitle: String = "完成",
+        onScroll: (() -> Void)? = nil
     ) {
         self.showSaveAndCancel = showSaveAndCancel
         self.showPinButton = showPinButton
         self.confirmTitle = confirmTitle
+        self.onScroll = onScroll
         super.init(frame: NSRect(x: 0, y: 0, width: 820, height: 42))
         setup()
     }
@@ -176,6 +179,14 @@ public final class ScreenshotToolbarView: NSVisualEffectView {
             mainRow.addArrangedSubview(pinBtn)
         }
 
+        if let onScroll {
+            let scroll = makeIconButton(symbol: "arrow.up.and.down", tooltip: "长截图（S）", action: onScroll)
+            scroll.identifier = NSUserInterfaceItemIdentifier("scrollSelection")
+            scroll.setAccessibilityLabel("长截图")
+            scroll.image = Self.scrollIcon()
+            mainRow.addArrangedSubview(scroll)
+        }
+
         if showSaveAndCancel {
             let saveBtn = makeIconButton(symbol: "square.and.arrow.down", tooltip: "另存为… (⌘S)") { [weak self] in
                 guard let self = self else { return }
@@ -202,6 +213,25 @@ public final class ScreenshotToolbarView: NSVisualEffectView {
 
         let fitting = fittingSize
         setFrameSize(NSSize(width: fitting.width, height: 42))
+    }
+
+    private static func scrollIcon() -> NSImage {
+        let image = NSImage(size: NSSize(width: 18, height: 20), flipped: false) { _ in
+            let path = NSBezierPath(roundedRect: NSRect(x: 4.5, y: 5, width: 9, height: 10), xRadius: 1.5, yRadius: 1.5)
+            path.lineWidth = 1.5
+            path.lineJoinStyle = .round
+            path.lineCapStyle = .round
+            for (edge, tip) in [(CGFloat(16.8), CGFloat(19)), (3.2, 1)] {
+                path.move(to: NSPoint(x: 5, y: edge))
+                path.line(to: NSPoint(x: 9, y: tip))
+                path.line(to: NSPoint(x: 13, y: edge))
+            }
+            NSColor.black.setStroke()
+            path.stroke()
+            return true
+        }
+        image.isTemplate = true
+        return image
     }
 
     private func makeDivider() -> NSView {

@@ -140,7 +140,9 @@ public final class ScreenshotOverlayController: @unchecked Sendable {
     private func runCaptureForSession(sessionID sid: UInt64) {
         Task { @MainActor in
             do {
-                let windowRects = ScreenCaptureEngine.visibleWindowRects()
+                let primaryHeight = ScreenCaptureEngine.primaryScreenHeight()
+                let wantsWindows = self.session.mode != .fullScreenInstant
+                async let windowRects = wantsWindows ? ScreenCaptureEngine.visibleWindowRects(primaryHeight: primaryHeight) : []
                 let displays = try await ScreenCaptureEngine.captureAllDisplays()
                 guard self.session.isCurrent(sessionID: sid) else { return }
 
@@ -151,7 +153,7 @@ public final class ScreenshotOverlayController: @unchecked Sendable {
                     return
                 }
 
-                self.presentOverlays(sessionID: sid, displays: displays, windowRects: windowRects)
+                self.presentOverlays(sessionID: sid, displays: displays, windowRects: await windowRects)
             } catch {
                 guard self.session.isCurrent(sessionID: sid) else { return }
                 self.endCaptureSession(sessionID: sid)
@@ -178,9 +180,8 @@ public final class ScreenshotOverlayController: @unchecked Sendable {
     }
 
     private func presentOverlays(sessionID sid: UInt64, displays: [CapturedDisplay], windowRects: [CGRect]) {
-        // ONLY destroy old windows — DO NOT end the current capture session or clear its callback/hint!
-        clearOverlayWindows()
         guard session.isCurrent(sessionID: sid) else { return }
+        clearOverlayWindows()
 
         let mode = session.mode
         let saveDir = session.saveDirectory
@@ -196,7 +197,17 @@ public final class ScreenshotOverlayController: @unchecked Sendable {
                 mode: mode,
                 hintBanner: hint,
                 onRegionSelected: { [weak self] capturedDisplay, localRect in
-                    guard let self = self else { return }
+                    guard let self = self, self.session.isCurrent(sessionID: sid) else { return }
+                    if mode == .interactive {
+                        // Reuse the frozen selection as the first frame. No intermediate
+                        // delivery, clipboard update or second region picker.
+                        self.lastSelectionGlobalRect = localRect.offsetBy(
+                            dx: capturedDisplay.screenFrame.minX, dy: capturedDisplay.screenFrame.minY)
+                        self.endCaptureSession(sessionID: sid)
+                        ScrollingCaptureController.shared.startFromSelection(
+                            display: capturedDisplay, localRect: localRect, saveDirectory: saveDir)
+                        return
+                    }
                     self.clearOverlayWindows()
                     self.session.fireRegionCallbackOnce(sessionID: sid, display: capturedDisplay, rect: localRect)
                 },
@@ -209,7 +220,7 @@ public final class ScreenshotOverlayController: @unchecked Sendable {
                 }
             )
             windows.append(window)
-            window.makeKeyAndOrderFront(nil)
+            window.orderFrontRegardless()
         }
 
         let mouseLoc = NSEvent.mouseLocation
@@ -267,7 +278,7 @@ public final class ScreenshotOverlayController: @unchecked Sendable {
 
 // MARK: - Overlay Window
 
-private final class OverlayWindow: NSWindow {
+final class OverlayWindow: NSWindow {
     private let overlayView: OverlayCanvasView
 
     init(
@@ -308,8 +319,19 @@ private final class OverlayWindow: NSWindow {
         ignoresMouseEvents = false
         acceptsMouseMovedEvents = true
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
-        contentView = overlayView
-        setFrame(display.screenFrame, display: true)
+        // Keep the frozen screenshot in a static backing layer. Only the
+        // translucent mask, handles and magnifier need to change on hover.
+        let host = NSView(frame: overlayView.frame)
+        host.wantsLayer = true
+        let background = CALayer()
+        background.frame = host.bounds
+        background.contentsScale = display.scale
+        background.contents = display.image
+        host.layer?.addSublayer(background)
+        host.addSubview(overlayView)
+        contentView = host
+        setFrame(display.screenFrame, display: false)
+        makeFirstResponder(overlayView)
     }
 
     override var canBecomeKey: Bool { true }
@@ -343,11 +365,23 @@ private final class OverlayCanvasView: NSView {
     private let onFinish: (CGRect?) -> Void
 
     private let document = AnnotationDocument()
-    private let toolbar = ScreenshotToolbarView()
+    private lazy var toolbar: ScreenshotToolbarView = {
+        let bar = ScreenshotToolbarView(onScroll: { [weak self] in self?.scrollSelection() })
+        bar.delegate = self
+        bar.isHidden = true
+        bar.restoreLastPreferences()
+        activeColorHex = bar.selectedColorHex
+        activeLineWidth = bar.selectedLineWidth
+        bar.selectTool(.select)
+        addSubview(bar)
+        return bar
+    }()
     private let showMagnifier: Bool
 
     private var hoveredWindowLocalRect: CGRect?
+    private var cycledWindow: CGRect?
     private var selectionRect: CGRect?
+    private var scrollHint: String?
     private var aspectPreset: AspectRatioPreset = .free
     private var mouseLocation: CGPoint = .zero
     private var dragMode: DragMode = .none
@@ -377,7 +411,7 @@ private final class OverlayCanvasView: NSView {
     ) {
         self.sessionID = sessionID
         self.display = display
-        self.windowRects = windowRects
+        self.windowRects = ScreenCaptureEngine.localWindowRects(windowRects, screen: display.screenFrame)
         self.lastSelectionGlobalRect = lastSelectionGlobalRect
         self.saveDirectory = saveDirectory
         self.mode = mode
@@ -388,13 +422,10 @@ private final class OverlayCanvasView: NSView {
 
         super.init(frame: CGRect(origin: .zero, size: display.screenFrame.size))
         wantsLayer = true
-        toolbar.delegate = self
-        toolbar.isHidden = true
-        toolbar.restoreLastPreferences()
-        activeColorHex = toolbar.selectedColorHex
-        activeLineWidth = toolbar.selectedLineWidth
-        toolbar.selectTool(.select)
-        addSubview(toolbar)
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
+        let mouse = NSEvent.mouseLocation
+        mouseLocation = CGPoint(x: mouse.x-display.screenFrame.minX, y: mouse.y-display.screenFrame.minY)
+        updateHoveredWindow(at: mouseLocation)
     }
 
     @available(*, unavailable)
@@ -406,10 +437,11 @@ private final class OverlayCanvasView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        guard window != nil else { return }
         window?.makeFirstResponder(self)
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.mouseMoved, .activeAlways, .inVisibleRect],
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
             owner: self,
             userInfo: nil
         )
@@ -421,7 +453,7 @@ private final class OverlayCanvasView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
 
-        ctx.draw(display.image, in: bounds)
+        ctx.clear(dirtyRect)
 
         if let sel = selectionRect?.standardized, sel.width >= 1, sel.height >= 1 {
             ctx.saveGState()
@@ -431,7 +463,9 @@ private final class OverlayCanvasView: NSView {
             ctx.fillPath(using: .evenOdd)
             ctx.restoreGState()
 
-            let croppedBase = cropBaseImage(for: sel)
+            let requiresBase = document.items.contains { $0.tool == .mosaic || $0.tool == .blur }
+                || activeDraftItem?.tool == .mosaic || activeDraftItem?.tool == .blur
+            let croppedBase = requiresBase ? cropBaseImage(for: sel) : nil
             ctx.saveGState()
             ctx.clip(to: sel)
             ctx.translateBy(x: sel.minX, y: sel.maxY)
@@ -462,14 +496,12 @@ private final class OverlayCanvasView: NSView {
         } else {
             ctx.saveGState()
             ctx.setFillColor(NSColor.black.withAlphaComponent(0.28).cgColor)
-            ctx.fill(bounds)
+            ctx.addRect(bounds)
+            if let winRect = hoveredWindowLocalRect { ctx.addRect(winRect) }
+            ctx.fillPath(using: .evenOdd)
             ctx.restoreGState()
 
             if let winRect = hoveredWindowLocalRect {
-                ctx.saveGState()
-                ctx.clip(to: winRect)
-                ctx.draw(display.image, in: bounds)
-                ctx.restoreGState()
 
                 ctx.saveGState()
                 ctx.setStrokeColor(NSColor.systemBlue.cgColor)
@@ -479,7 +511,7 @@ private final class OverlayCanvasView: NSView {
                 drawDimensionPill(for: winRect, in: ctx, showHint: false)
             }
 
-            if showMagnifier {
+            if showMagnifier && bounds.contains(mouseLocation) {
                 drawMagnifierHUD(at: mouseLocation, in: ctx)
             }
 
@@ -510,7 +542,7 @@ private final class OverlayCanvasView: NSView {
         let pxW = Int((rect.width * display.scale).rounded())
         let pxH = Int((rect.height * display.scale).rounded())
         let ratioTag = (aspectPreset == .free) ? "" : " · \(aspectPreset.rawValue)"
-        let hintTag = showHint ? "  (双击完成 · 方向键微调)" : ""
+        let hintTag = showHint ? "  " + (scrollHint ?? "双击完成 · S 长截图 · 方向键微调") : ""
         let label = "\(pxW) × \(pxH)\(ratioTag)\(hintTag)"
         let attrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium),
@@ -537,7 +569,7 @@ private final class OverlayCanvasView: NSView {
         (label as NSString).draw(at: NSPoint(x: pillRect.minX + 7, y: pillRect.minY + 3), withAttributes: attrs)
     }
 
-    private func drawMagnifierHUD(at pt: CGPoint, in ctx: CGContext) {
+    private func magnifierFrame(at pt: CGPoint) -> CGRect {
         let size: CGFloat = 124
         let infoHeight: CGFloat = 52
         let totalHeight = size + infoHeight
@@ -547,15 +579,21 @@ private final class OverlayCanvasView: NSView {
         if ox + size > bounds.maxX - 10 { ox = pt.x - size - 22 }
         if oy < bounds.minY + 10 { oy = pt.y + 22 }
 
-        let panelRect = CGRect(x: ox, y: oy, width: size, height: totalHeight)
+        return CGRect(x: ox, y: oy, width: size, height: totalHeight)
+    }
+
+    private func drawMagnifierHUD(at pt: CGPoint, in ctx: CGContext) {
+        let panelRect = magnifierFrame(at: pt)
+        let ox = panelRect.minX, oy = panelRect.minY, size = panelRect.width
+        let infoHeight = panelRect.height - size
         let zoomRect = CGRect(x: ox, y: oy + infoHeight, width: size, height: size)
 
         let pxX = Int(max(0, min(CGFloat(display.image.width - 1), pt.x * display.scale)))
         let pxY = Int(max(0, min(CGFloat(display.image.height - 1), (bounds.height - pt.y) * display.scale)))
 
         let patchRadius = 9
-        let cropX = max(0, min(display.image.width - (patchRadius * 2 + 1), pxX - patchRadius))
-        let cropY = max(0, min(display.image.height - (patchRadius * 2 + 1), pxY - patchRadius))
+        let cropX = pxX - patchRadius
+        let cropY = pxY - patchRadius
         let cropRect = CGRect(x: cropX, y: cropY, width: patchRadius * 2 + 1, height: patchRadius * 2 + 1)
 
         ctx.saveGState()
@@ -566,9 +604,13 @@ private final class OverlayCanvasView: NSView {
         ctx.addPath(bgPath)
         ctx.clip()
 
-        if let patch = display.image.cropping(to: cropRect) {
+        let clipped = cropRect.intersection(CGRect(x: 0, y: 0, width: display.image.width, height: display.image.height))
+        if let patch = display.image.cropping(to: clipped) {
+            let unit = size / cropRect.width
             ctx.interpolationQuality = .none
-            ctx.draw(patch, in: zoomRect)
+            ctx.draw(patch, in: CGRect(x: zoomRect.minX + (clipped.minX-cropRect.minX)*unit,
+                                      y: zoomRect.minY + (cropRect.maxY-clipped.maxY)*unit,
+                                      width: clipped.width*unit, height: clipped.height*unit))
         }
 
         ctx.setStrokeColor(NSColor.systemCyan.withAlphaComponent(0.9).cgColor)
@@ -600,7 +642,7 @@ private final class OverlayCanvasView: NSView {
         ]
         (hexStr as NSString).draw(at: NSPoint(x: ox + 25, y: oy + 28), withAttributes: monoAttrs)
         ("RGB \(rgbStr)" as NSString).draw(at: NSPoint(x: ox + 8, y: oy + 14), withAttributes: hintAttrs)
-        ("H/R色值 · F全屏 · D上次" as NSString).draw(at: NSPoint(x: ox + 8, y: oy + 2), withAttributes: hintAttrs)
+        ("Tab切窗 · F全屏 · D上次" as NSString).draw(at: NSPoint(x: ox + 8, y: oy + 2), withAttributes: hintAttrs)
         ctx.restoreGState()
 
         ctx.saveGState()
@@ -613,17 +655,38 @@ private final class OverlayCanvasView: NSView {
 
     // MARK: - Mouse Handling
 
+    override func mouseEntered(with event: NSEvent) {
+        if selectionRect == nil { window?.makeKey() }
+        mouseMoved(with: event)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        guard selectionRect == nil else { return }
+        mouseLocation = CGPoint(x: -1, y: -1)
+        hoveredWindowLocalRect = nil
+        cycledWindow = nil
+        needsDisplay = true
+    }
+
     override func mouseMoved(with event: NSEvent) {
+        let oldPoint = mouseLocation
+        let oldHit = hoveredWindowLocalRect
         mouseLocation = convert(event.locationInWindow, from: nil)
         if selectionRect == nil {
             updateHoveredWindow(at: mouseLocation)
-            needsDisplay = true
+            if oldHit != hoveredWindowLocalRect {
+                needsDisplay = true
+            } else if showMagnifier {
+                setNeedsDisplay(magnifierFrame(at: oldPoint).insetBy(dx: -2, dy: -2))
+                setNeedsDisplay(magnifierFrame(at: mouseLocation).insetBy(dx: -2, dy: -2))
+            }
         } else {
             updateCursor(at: mouseLocation)
         }
     }
 
     override func mouseDown(with event: NSEvent) {
+        scrollHint = nil
         commitInlineTextIfNeeded()
         let pt = convert(event.locationInWindow, from: nil)
         mouseLocation = pt
@@ -679,7 +742,15 @@ private final class OverlayCanvasView: NSView {
             return
         }
 
+        updateHoveredWindow(at: pt)
         dragMode = .selecting(anchor: pt)
+    }
+
+    private func dragRect(from anchor: CGPoint, to pt: CGPoint) -> CGRect {
+        let w = abs(pt.x - anchor.x)
+        let h = aspectPreset.ratio.map { w / $0 } ?? abs(pt.y - anchor.y)
+        return CGRect(x: min(pt.x, anchor.x), y: pt.y >= anchor.y ? anchor.y : anchor.y-h,
+                      width: w, height: h).intersection(bounds)
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -691,19 +762,7 @@ private final class OverlayCanvasView: NSView {
             break
 
         case .selecting(let anchor):
-            var rect = CGRect(
-                x: min(anchor.x, pt.x),
-                y: min(anchor.y, pt.y),
-                width: abs(pt.x - anchor.x),
-                height: abs(pt.y - anchor.y)
-            )
-            if let ratio = aspectPreset.ratio, rect.width >= 4 {
-                let targetH = rect.width / ratio
-                let originY = pt.y >= anchor.y ? anchor.y : anchor.y - targetH
-                rect = CGRect(x: rect.minX, y: originY, width: rect.width, height: targetH).intersection(bounds)
-            }
-            selectionRect = rect
-            toolbar.isHidden = true
+            selectionRect = dragRect(from: anchor, to: pt)
             needsDisplay = true
 
         case .movingSelection(let offset):
@@ -754,10 +813,12 @@ private final class OverlayCanvasView: NSView {
         switch dragMode {
         case .selecting(let anchor):
             let dist = hypot(pt.x - anchor.x, pt.y - anchor.y)
-            if dist < 4, let winRect = hoveredWindowLocalRect {
-                selectionRect = winRect
-            } else if let sel = selectionRect?.standardized, sel.width < 6 || sel.height < 6 {
+            // The last mouseDragged event can trail the actual release point.
+            if dist < 4 {
+                updateHoveredWindow(at: pt)
                 selectionRect = hoveredWindowLocalRect
+            } else {
+                selectionRect = dragRect(from: anchor, to: pt)
             }
             if let sel = selectionRect?.standardized, sel.width >= 6, sel.height >= 6 {
                 selectionRect = sel
@@ -772,7 +833,7 @@ private final class OverlayCanvasView: NSView {
                 showAndPositionToolbar()
             } else {
                 selectionRect = nil
-                toolbar.isHidden = true
+                updateHoveredWindow(at: pt)
             }
             needsDisplay = true
 
@@ -812,6 +873,20 @@ private final class OverlayCanvasView: NSView {
     override func keyDown(with event: NSEvent) {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
+
+        if mode == .interactive, selectionRect != nil, inlineTextField == nil,
+           flags.intersection([.command, .control, .option, .shift]).isEmpty,
+           chars == "s" || event.keyCode == 1 {
+            if !event.isARepeat { scrollSelection() }
+            return
+        }
+
+        if event.keyCode == 48, selectionRect == nil {
+            cycledWindow = ScreenCaptureEngine.windowHit(at: mouseLocation, in: windowRects, skipping: hoveredWindowLocalRect)
+            hoveredWindowLocalRect = cycledWindow
+            needsDisplay = true
+            return
+        }
 
         if event.keyCode == 53 { // Esc
             if inlineTextField != nil {
@@ -920,6 +995,7 @@ private final class OverlayCanvasView: NSView {
                     return
                 }
                 selectionRect = bounds
+                if mode == .ocrOnly { performOCRAndFinish(); return }
                 showAndPositionToolbar()
                 needsDisplay = true
                 return
@@ -933,6 +1009,8 @@ private final class OverlayCanvasView: NSView {
                 ).intersection(bounds)
                 if local.width >= 6, local.height >= 6 {
                     selectionRect = local
+                    if mode == .regionCallback { onRegionSelected(display, local); return }
+                    if mode == .ocrOnly { performOCRAndFinish(); return }
                     showAndPositionToolbar()
                     needsDisplay = true
                 }
@@ -1055,6 +1133,7 @@ private final class OverlayCanvasView: NSView {
     }
 
     private func updateToolbarUndoRedo() {
+        scrollHint = nil
         toolbar.updateUndoRedo(canUndo: document.canUndo, canRedo: document.canRedo)
     }
 
@@ -1065,18 +1144,12 @@ private final class OverlayCanvasView: NSView {
     }
 
     private func updateHoveredWindow(at pt: CGPoint) {
-        let globalPt = CGPoint(x: pt.x + display.screenFrame.minX, y: pt.y + display.screenFrame.minY)
-        if let hit = windowRects.first(where: { $0.contains(globalPt) }) {
-            let local = CGRect(
-                x: hit.minX - display.screenFrame.minX,
-                y: hit.minY - display.screenFrame.minY,
-                width: hit.width,
-                height: hit.height
-            ).intersection(bounds)
-            hoveredWindowLocalRect = (local.width >= 20 && local.height >= 20) ? local : nil
-        } else {
-            hoveredWindowLocalRect = bounds
+        if let chosen = cycledWindow, chosen.contains(pt) {
+            hoveredWindowLocalRect = chosen
+            return
         }
+        cycledWindow = nil
+        hoveredWindowLocalRect = ScreenCaptureEngine.windowHit(at: pt, in: windowRects)
     }
 
     private func handleRect(for handle: SelectionHandle, in sel: CGRect) -> CGRect {
@@ -1197,6 +1270,23 @@ private final class OverlayCanvasView: NSView {
     }
 
     // MARK: - Unified Delivery Actions
+
+    private func scrollSelection() {
+        guard mode == .interactive, let rect = selectionRect?.standardized, case .none = dragMode else { return }
+        commitInlineTextIfNeeded()
+        // Never start a live capture behind a redaction or discard edits.
+        if !document.items.isEmpty {
+            scrollHint = "请先撤销标注，长截图完成后可重新标注"
+        } else if !ScrollingCaptureController.shared.canStart {
+            scrollHint = "请先完成正在进行的长截图"
+        } else if !ScrollingCaptureController.canCapture(rect, on: display) {
+            scrollHint = "长截图至少需要 16 × 48 像素，请放大选区"
+        } else {
+            onRegionSelected(display, rect)
+            return
+        }
+        needsDisplay = true
+    }
 
     private func deliverAndFinish(intent: ScreenshotDeliveryIntent) {
         guard let result = renderSelectedResultStrict() else { return }

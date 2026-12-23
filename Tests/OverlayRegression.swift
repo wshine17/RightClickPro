@@ -1,0 +1,115 @@
+import AppKit
+
+// Runs in a macOS GUI session. No desktop pixels, global events or system clipboard.
+@MainActor
+func checkOverlayWindow() {
+    _ = NSApplication.shared
+    let bounds = CGRect(x: 0, y: 0, width: 1000, height: 640)
+    let front = CGRect(x: 110, y: 90, width: 230, height: 210)
+    let back = CGRect(x: 40, y: 20, width: 800, height: 530)
+    let display = CapturedDisplay(displayID: 1, screenFrame: bounds, scale: 1,
+        image: makeTestImageWithText("TEST", width: 1000, height: 640))
+    var chosen: CGRect?
+    let win = OverlayWindow(sessionID: 1, display: display, windowRects: [front,back],
+        lastSelectionGlobalRect: nil, saveDirectory: nil, mode: .regionCallback,
+        onRegionSelected: { _,rect in chosen = rect }, onFinish: { _ in })
+    defer { win.close() }
+    let host = win.contentView!
+    let view = host.subviews.first!
+    func event(_ type: NSEvent.EventType, _ x: Int, _ y: Int) -> NSEvent {
+        NSEvent.mouseEvent(with: type, location: CGPoint(x: x, y: y), modifierFlags: [], timestamp: 1,
+            windowNumber: win.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+    }
+    view.mouseMoved(with: event(.mouseMoved, 600, 350))
+    view.mouseDown(with: event(.leftMouseDown, 140, 120))
+    view.mouseUp(with: event(.leftMouseUp, 140, 120))
+    assertEqual(chosen, front, "Click rechecks window after stale hover")
+    let win2 = OverlayWindow(sessionID: 2, display: display, windowRects: [front,back],
+        lastSelectionGlobalRect: nil, saveDirectory: nil, mode: .regionCallback,
+        onRegionSelected: { _,rect in chosen = rect }, onFinish: { _ in })
+    defer { win2.close() }
+    let canvas = win2.contentView!.subviews.first!
+    canvas.mouseMoved(with: event(.mouseMoved, 140, 120))
+    win2.display()
+    win2.contentView!.layoutSubtreeIfNeeded()
+    CATransaction.flush()
+    let layers = win2.contentView!.layer!.sublayers!
+    assertTrue(layers.count >= 2 && layers.first?.contents != nil && layers.last === canvas.layer,
+               "Backdrop and interactive layer are ordered")
+    let ctx = CGContext(data:nil, width:1000, height:640, bitsPerComponent:8, bytesPerRow:4000,
+                        space:CGColorSpaceCreateDeviceRGB(), bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue)!
+    // AppKit uses a private tiled backing object which CALayer.render(in:)
+    // cannot read offscreen. Draw the overlay into its own transparent bitmap.
+    let mask = CGContext(data:nil, width:1000, height:640, bitsPerComponent:8, bytesPerRow:4000,
+                         space:CGColorSpaceCreateDeviceRGB(), bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue)!
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(cgContext: mask, flipped: false)
+    canvas.draw(bounds)
+    NSGraphicsContext.restoreGraphicsState()
+    layers[0].render(in:ctx)
+    ctx.draw(mask.makeImage()!, in:bounds)
+    let output = ctx.makeImage()!
+    let inside = ScreenCaptureEngine.samplePixelColor(in:output,pixelX:320,pixelY:440)
+    let outside = ScreenCaptureEngine.samplePixelColor(in:output,pixelX:700,pixelY:440)
+    print("Overlay sample",inside as Any,outside as Any)
+    assertTrue((inside?.r ?? 0) > 240 && (outside?.r ?? 0) > 120 && (outside?.r ?? 255) < 220, "Highlight preserves window and dims outside")
+    canvas.keyDown(with: NSEvent.keyEvent(with:.keyDown, location:.zero, modifierFlags:[], timestamp:1,
+        windowNumber:win2.windowNumber,context:nil,characters:"\t",charactersIgnoringModifiers:"\t",isARepeat:false,keyCode:48)!)
+    canvas.mouseDown(with:event(.leftMouseDown,140,120))
+    canvas.mouseUp(with:event(.leftMouseUp,140,120))
+    assertEqual(chosen, back, "Tab cycles overlapped windows before click")
+    // A completed region callback closes its window. Start a fresh session.
+    let win3 = OverlayWindow(sessionID: 3, display: display, windowRects: [front,back],
+        lastSelectionGlobalRect: nil, saveDirectory: nil, mode: .regionCallback,
+        onRegionSelected: { _,rect in chosen = rect }, onFinish: { _ in })
+    defer { win3.close() }
+    let drag = win3.contentView!.subviews.first!
+    chosen = nil
+    drag.mouseDown(with:event(.leftMouseDown,130,150))
+    drag.mouseDragged(with:event(.leftMouseDragged,240,220))
+    drag.mouseUp(with:event(.leftMouseUp,315,285))
+    assertEqual(chosen, CGRect(x:130,y:150,width:185,height:135), "Fast drag uses final release coordinates")
+    let crop = CoordinateMath.appKitLocalToPixelCrop(chosen!, screenSize: bounds.size, scale: 2)
+    assertEqual(crop, CGRect(x:260,y:710,width:370,height:270), "Retina final pixel bounds")
+
+    // Route both entry points through the same selection callback without
+    // actually capturing live screen contents or touching the clipboard.
+    func scrollButton(in view: NSView) -> NSButton? {
+        if view.identifier?.rawValue == "scrollSelection" { return view as? NSButton }
+        for child in view.subviews {
+            if let button = scrollButton(in: child) { return button }
+        }
+        return nil
+    }
+    assertTrue(scrollButton(in: ScreenshotToolbarView()) == nil, "Standalone image editor has no live-capture button")
+    for useKeyboard in [false, true] {
+        var selections = [CGRect]()
+        var finished = false
+        let win4 = OverlayWindow(sessionID: 4, display: display, windowRects: [front,back],
+            lastSelectionGlobalRect: nil, saveDirectory: nil, mode: .interactive,
+            onRegionSelected: { _, rect in selections.append(rect) }, onFinish: { _ in finished = true })
+        defer { win4.close() }
+        let surface = win4.contentView!.subviews.first!
+        surface.mouseDown(with: event(.leftMouseDown,130,150))
+        surface.mouseDragged(with: event(.leftMouseDragged,315,285))
+        surface.mouseUp(with: event(.leftMouseUp,315,285))
+        win4.display()
+        win4.contentView!.layoutSubtreeIfNeeded()
+        guard let button = scrollButton(in: surface) else {
+            assertTrue(false, "Scroll action missing from selection toolbar")
+            return
+        }
+        let frame = button.convert(button.bounds, to: surface)
+        assertTrue(!button.isHiddenOrHasHiddenAncestor && bounds.contains(frame) && frame.width > 0,
+                   "Scroll button visible within the screen")
+        assertTrue(selections.isEmpty && !finished, "Selecting a rectangle alone does not capture")
+        if useKeyboard {
+            surface.keyDown(with: NSEvent.keyEvent(with:.keyDown, location:.zero, modifierFlags:[], timestamp:1,
+                windowNumber:win4.windowNumber,context:nil,characters:"s",charactersIgnoringModifiers:"s",isARepeat:false,keyCode:1)!)
+        } else {
+            button.performClick(nil)
+        }
+        assertEqual(selections, [CGRect(x:130,y:150,width:185,height:135)], useKeyboard ? "S reuses selection" : "Toolbar reuses selection")
+        assertTrue(!finished, "Scrolling never delivers an intermediate screenshot")
+    }
+}

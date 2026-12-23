@@ -30,6 +30,8 @@ SOURCES=(
   "$ROOT/Sources/App/FinderActions/QuickMenuPanelController.swift"
   "$ROOT/Sources/App/UI/MenuBarController.swift"
   "$ROOT/Sources/App/UI/PreferencesView.swift"
+  "$ROOT/Tests/StitchRegression.swift"
+  "$ROOT/Tests/OverlayRegression.swift"
   "$ROOT/Tests/CoreTests.swift"
 )
 

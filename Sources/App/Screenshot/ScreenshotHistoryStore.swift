@@ -57,7 +57,7 @@ public final class ScreenshotHistoryStore: @unchecked Sendable {
         config: ScreenshotConfig = AppConfigStore.load().screenshot,
         async: Bool = true
     ) -> Bool {
-        guard config.keepHistory else {
+        guard config.recordsHistory else {
             return false
         }
 

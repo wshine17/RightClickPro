@@ -120,6 +120,7 @@ func runAllTests() async throws {
     let legacyURL = tmpDir.appendingPathComponent("legacy_v1.json")
     try Data(legacyJSON.utf8).write(to: legacyURL)
     let migrated = AppConfigStore.load(from: legacyURL)
+    assertTrue(!migrated.screenshot.keepHistory, "Legacy clipboard-only migration disables old history flag")
     assertEqual(migrated.screenshot.saveMode, .copyOnly, "Legacy autoCopyToClipboard does NOT infer auto-save")
     assertEqual(migrated.screenshot.copyWhenAutoSaving, false, "Legacy autoCopyToClipboard preserved as copyWhenAutoSaving")
     assertEqual(migrated.screenshot.saveDirectory, "~/Desktop/LegacyShots", "Legacy saveDirectory preserved")
@@ -142,7 +143,7 @@ func runAllTests() async throws {
     let matrixCases: [(ScreenshotSaveMode, Bool, Bool, Bool, Bool)] = [
         // mode, keepHistory, expectSaved, expectCopied, expectHistory
         (.copyOnly, false, false, true, false),
-        (.copyOnly, true, false, true, true),
+        (.copyOnly, true, false, true, false),
         (.saveOnly, false, true, false, false),
         (.saveOnly, true, true, false, true),
         (.saveAndCopy, false, true, true, false),
@@ -168,16 +169,33 @@ func runAllTests() async throws {
         assertEqual(clipboardToken == "NEW_IMAGE", expectCopied, "Matrix \(mode.rawValue)+history=\(keepHistory) clipboard")
         assertEqual(histCount == 1, expectHistory, "Matrix \(mode.rawValue)+history=\(keepHistory) history")
         assertEqual(outcome.didRecordHistory, expectHistory, "Matrix \(mode.rawValue)+history=\(keepHistory) outcome.history")
-        if mode == .copyOnly && !keepHistory {
-            assertTrue(!fm.fileExists(atPath: saveDir.path) && !fm.fileExists(atPath: histDir.path), "Zero disk writes for copyOnly + history off")
+        if mode == .copyOnly {
+            assertTrue(!store.record(image: sampleImg, config: cfg, async: false), "History store rejects clipboard-only, even with stale flags")
+            assertTrue(!fm.fileExists(atPath: saveDir.path) && !fm.fileExists(atPath: histDir.path), "Clipboard-only creates neither folder nor history index")
         }
     }
 
     // Override intents
     var autoCfg = ScreenshotConfig(saveMode: .saveAndCopy, saveDirectory: tmpDir.appendingPathComponent("unused").path, keepHistory: false)
     autoCfg.defaultFormat = .png
+    autoCfg.keepHistory = true
     let copyPlan = ScreenshotDeliveryService.makePlan(intent: .explicitCopyOnly, config: autoCfg)
-    assertTrue(copyPlan.shouldSaveToFolder == nil && copyPlan.shouldCopy, "⌘C override skips auto-save")
+    assertTrue(copyPlan.shouldSaveToFolder == nil && copyPlan.shouldCopy && !copyPlan.shouldRecordHistory, "⌘C override skips auto-save and history")
+    let existingDir = tmpDir.appendingPathComponent("existing_history")
+    let existing = ScreenshotHistoryStore(directory: existingDir)
+    assertTrue(existing.record(image: sampleImg, config: autoCfg, async: false), "File mode can opt into history")
+    let index = existingDir.appendingPathComponent("index.json")
+    let oldIndex = try Data(contentsOf: index)
+    let oldItems = existing.items
+    var stale = autoCfg
+    stale.saveMode = .copyOnly
+    for intent in [ScreenshotDeliveryIntent.defaultComplete, .explicitCopyOnly, .explicitSaveAs, .pinOnly, .finderFolderOverride(tmpDir)] {
+        assertTrue(!ScreenshotDeliveryService.makePlan(intent: intent, config: stale).shouldRecordHistory, "No History in clipboard-only mode for \(intent)")
+    }
+    _ = ScreenshotDeliveryService.shared.deliverHeadless(image: sampleImg, intent: .defaultComplete,
+        config: stale, historyStore: existing, clipboardWriter: { _ in })
+    let afterIndex = try Data(contentsOf: index)
+    assertTrue(oldItems == existing.items && oldIndex == afterIndex && fm.fileExists(atPath: oldItems[0].filePath), "Old history preserved without new entries")
     let saveAsPlan = ScreenshotDeliveryService.makePlan(intent: .explicitSaveAs, config: autoCfg)
     assertTrue(saveAsPlan.shouldShowSavePanel && saveAsPlan.shouldSaveToFolder == nil, "⌘S override shows save panel only")
     let pinPlan = ScreenshotDeliveryService.makePlan(intent: .pinOnly, config: autoCfg)
@@ -189,19 +207,17 @@ func runAllTests() async throws {
     // 2b. Concurrent atomic saves never overwrite
     let concDir = tmpDir.appendingPathComponent("concurrent")
     let fixedDate = Date(timeIntervalSince1970: 1_798_040_000)
-    let group = DispatchGroup()
-    let lock = NSLock()
-    var savedNames = Set<String>()
-    for _ in 0..<8 {
-        group.enter()
-        DispatchQueue.global().async {
-            if let u = try? ScreenshotDeliveryService.writeAtomically(image: sampleImg, toDirectory: concDir, filenameFormat: .dateTimeDash, format: .png, date: fixedDate) {
-                lock.lock(); savedNames.insert(u.lastPathComponent); lock.unlock()
+    let savedNames = await withTaskGroup(of: String?.self) { group in
+        for _ in 0..<8 {
+            group.addTask {
+                try? ScreenshotDeliveryService.writeAtomically(image: sampleImg, toDirectory: concDir,
+                    filenameFormat: .dateTimeDash, format: .png, date: fixedDate).lastPathComponent
             }
-            group.leave()
         }
+        var names = Set<String>()
+        for await name in group { if let name { names.insert(name) } }
+        return names
     }
-    group.wait()
     assertEqual(savedNames.count, 8, "Concurrent atomic saves create 8 unique files without overwrite")
 
     // 2c. History strict ownership containment (never deletes outside files)
@@ -239,6 +255,18 @@ func runAllTests() async throws {
     assertEqual(callbackCount, 1, "OverlaySessionState callback count == 1")
     let sid2 = ovState.begin(mode: .interactive)
     assertTrue(!ovState.isCurrent(sessionID: sid1) && ovState.isCurrent(sessionID: sid2), "Stale session rejected after restart")
+
+    let screen = CGRect(x:-1000, y:100, width:1000, height:600)
+    let floating = CGRect(x:-150,y:200,width:300,height:200)
+    let background = CGRect(x:-990,y:100,width:1200,height:550)
+    let rects = ScreenCaptureEngine.localWindowRects([CGRect(x:-4,y:100,width:50,height:600),
+        floating,floating,background],screen:screen)
+    assertEqual(rects.count,2,"Ignore offscreen slivers and duplicate windows")
+    let cursor = CGPoint(x:900,y:200)
+    let hit = ScreenCaptureEngine.windowHit(at:cursor,in:rects)
+    assertEqual(hit,CGRect(x:850,y:100,width:150,height:200),"Floating window on left display is clipped and selected")
+    assertEqual(ScreenCaptureEngine.windowHit(at:cursor,in:rects,skipping:hit),rects.last,"Next overlapped window")
+    assertTrue(ScreenCaptureEngine.windowHit(at:.zero,in:rects) == nil,"Empty desktop does not select entire screen")
 
     // 4. AnnotationRenderer indexed-color PNG mosaic + opaque solid redaction
     let indexedImg = makeIndexedColorImage()
@@ -312,6 +340,7 @@ func runAllTests() async throws {
     assertEqual(batchRes.failures.count, 1, "Batch move recorded 1 failure for missing.txt")
     assertEqual(batchRes.failures[0].path, missingFile.path, "Batch move retained failed path for retry")
 
+    assertTrue(StitchRegression.run(), "Long screenshot alignment regressions")
     // 6. ImageStitcher regression: 400×360, 3 frames, 120px scroll, 24px sticky FOOTER must appear ONLY ONCE!
     let vw = 400, vh = 760
     let cs = CGColorSpace(name: CGColorSpace.sRGB)!
@@ -426,6 +455,9 @@ func runAllTests() async throws {
 struct CoreTestsRunner {
     static func main() async {
         do {
+            if ProcessInfo.processInfo.environment["RCP_TEST_OVERLAY"] == "1" {
+                checkOverlayWindow()
+            }
             try await runAllTests()
         } catch {
             print("FAIL: Uncaught error: \(error)")

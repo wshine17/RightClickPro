@@ -83,13 +83,16 @@ final class PreferencesViewModel: ObservableObject {
     }
 
     func setSaveMode(_ mode: ScreenshotSaveMode) {
+        let previous = config.screenshot
         config.screenshot.saveMode = mode
-        if mode == .saveAndCopy {
+        if mode == .copyOnly {
+            config.screenshot.keepHistory = false
+        } else if mode == .saveAndCopy {
             config.screenshot.copyWhenAutoSaving = true
         } else if mode == .saveOnly {
             config.screenshot.copyWhenAutoSaving = false
         }
-        save()
+        if !save() { config.screenshot = previous }
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {
@@ -427,12 +430,19 @@ private struct SaveAndPrivacyTab: View {
             }
 
             Section("截图历史与隐私") {
-                Toggle("保留截图历史（开启后会在本机历史目录另存副本）", isOn: $viewModel.config.screenshot.keepHistory)
-                    .onChange(of: viewModel.config.screenshot.keepHistory) { _, _ in
-                        viewModel.save()
+                Toggle("保留截图历史", isOn: Binding(
+                    get: { viewModel.config.screenshot.recordsHistory },
+                    set: { enabled in
+                        let old = viewModel.config.screenshot.keepHistory
+                        viewModel.config.screenshot.keepHistory = enabled
+                        if !viewModel.save() { viewModel.config.screenshot.keepHistory = old }
                         viewModel.refreshHistoryStats()
                     }
-                Text("当选择「仅复制到剪贴板」且关闭历史时，RightClickPro 不会在磁盘上写入任何截图副本、缓存或临时文件。")
+                ))
+                .disabled(viewModel.config.screenshot.saveMode == .copyOnly)
+                Text(viewModel.config.screenshot.saveMode == .copyOnly
+                     ? "仅复制模式已关闭历史记录。已有截图会保留，直到你手动清理。"
+                     : "开启后，应用会在本机 History 文件夹另存副本。按 ⌘C 只复制，不记录历史。")
                     .font(.caption)
                     .foregroundColor(.secondary)
 
@@ -442,7 +452,7 @@ private struct SaveAndPrivacyTab: View {
                     Text("50 张").tag(50)
                     Text("100 张").tag(100)
                 }
-                .disabled(!viewModel.config.screenshot.keepHistory)
+                .disabled(!viewModel.config.screenshot.recordsHistory)
                 .onChange(of: viewModel.config.screenshot.maxHistoryCount) { _, newVal in
                     viewModel.save()
                     ScreenshotHistoryStore.shared.prune(maxCount: newVal, retentionDays: viewModel.config.screenshot.historyRetentionDays)
@@ -454,7 +464,7 @@ private struct SaveAndPrivacyTab: View {
                     Text("仅保留 7 天").tag(7)
                     Text("仅保留 30 天").tag(30)
                 }
-                .disabled(!viewModel.config.screenshot.keepHistory)
+                .disabled(!viewModel.config.screenshot.recordsHistory)
                 .onChange(of: viewModel.config.screenshot.historyRetentionDays) { _, newVal in
                     viewModel.save()
                     ScreenshotHistoryStore.shared.prune(maxCount: viewModel.config.screenshot.maxHistoryCount, retentionDays: newVal)

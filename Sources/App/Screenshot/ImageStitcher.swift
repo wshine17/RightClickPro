@@ -10,413 +10,249 @@ public enum StitchStepResult: Equatable, Sendable {
     case maxHeightReached
 }
 
-/// Fast vertical overlap stitcher designed for scrolling screenshots.
-/// Explicitly detects and deduplicates sticky headers and sticky footers so repeated bars
-/// NEVER appear inside the stitched document body.
-public final class ImageStitcher: @unchecked Sendable {
-    private struct BodyChunk {
+/// Owned by the capture session's serial stitch queue.
+/// Freeze the prefix only up to a seam inside the verified overlap. The rest comes
+/// from the latest viewport, including any bottom toolbar, shadow or padding.
+public final class ImageStitcher {
+    private struct Tail {
         let image: CGImage
-        let topStaticH: Int
-        let bottomStaticH: Int
-        let prevGray: GrayBuffer
-        let prevHeaderH: Int
-        let prevFooterH: Int
-        let prevTotalHeight: Int
+        let gray: GrayBuffer
+        let start: Int
+        let height: Int
+        let top: Int
+        let bottom: Int
     }
 
-    public private(set) var width: Int = 0
-    public private(set) var headerHeight: Int = 0
-    public private(set) var footerHeight: Int = 0
-    public private(set) var bodyHeight: Int = 0
-
-    private var headerImage: CGImage?
-    private var footerImage: CGImage?
-    private var bodyChunks: [CGImage] = []
-    private var undoHistory: [BodyChunk] = []
-    private var lastGray: GrayBuffer?
-    private var firstFrameRef: CGImage?
-    private var lastFrameRef: CGImage?
-    private var stickyBoundsDetected: Bool = false
+    private var strips: [CGImage] = []
+    private var undo: [Tail] = []
+    private var tail: Tail?
     private let maxTotalHeight: Int
+    public var width: Int { tail?.image.width ?? 0 }
+    public var totalHeight: Int { tail?.height ?? 0 }
+    public var headerHeight: Int { tail?.top ?? 0 }
+    public var footerHeight: Int { tail?.bottom ?? 0 }
+    public var bodyHeight: Int { totalHeight - headerHeight - footerHeight }
+    public var frameCount: Int { tail == nil ? 0 : strips.count + 1 }
+    public var canUndoLastAppend: Bool { !undo.isEmpty }
+    public var atLimit: Bool { totalHeight >= maxTotalHeight }
 
     public init(maxTotalHeight: Int = 24_000) {
         self.maxTotalHeight = maxTotalHeight
     }
 
-    public var frameCount: Int {
-        if firstFrameRef == nil { return 0 }
-        return 1 + undoHistory.count
-    }
-
-    public var canUndoLastAppend: Bool { !undoHistory.isEmpty }
-
-    public var totalHeight: Int {
-        guard firstFrameRef != nil else { return 0 }
-        return headerHeight + bodyHeight + footerHeight
-    }
-
     public func reset() {
-        width = 0
-        headerHeight = 0
-        footerHeight = 0
-        bodyHeight = 0
-        headerImage = nil
-        footerImage = nil
-        bodyChunks.removeAll()
-        undoHistory.removeAll()
-        lastGray = nil
-        firstFrameRef = nil
-        lastFrameRef = nil
-        stickyBoundsDetected = false
+        strips.removeAll()
+        undo.removeAll()
+        tail = nil
     }
 
     @discardableResult
     public func undoLastAppend() -> Bool {
-        guard let last = undoHistory.popLast(), !bodyChunks.isEmpty else { return false }
-        let removed = bodyChunks.removeLast()
-        bodyHeight -= removed.height
-        lastGray = last.prevGray
-        headerHeight = last.prevHeaderH
-        footerHeight = last.prevFooterH
-        if undoHistory.isEmpty, let first = firstFrameRef {
-            stickyBoundsDetected = false
-            headerHeight = 0
-            footerHeight = 0
-            headerImage = nil
-            footerImage = nil
-            bodyChunks = [first]
-            bodyHeight = first.height
-        }
+        guard let previous = undo.popLast() else { return false }
+        strips.removeLast()
+        tail = previous
         return true
     }
 
     @discardableResult
     public func appendFrame(_ frame: CGImage) -> StitchStepResult {
-        guard frame.width >= 16, frame.height >= 48 else { return .mismatch }
-
-        guard let prevGray = lastGray, let firstFrame = firstFrameRef else {
-            firstFrameRef = frame
-            lastFrameRef = frame
-            width = frame.width
-            headerHeight = 0
-            footerHeight = 0
-            headerImage = nil
-            footerImage = nil
-            bodyChunks = [frame]
-            bodyHeight = frame.height
-            lastGray = GrayBuffer(from: frame)
-            stickyBoundsDetected = false
+        let h = frame.height
+        guard frame.width >= 16, h >= 48 else { return .mismatch }
+        guard !atLimit, h <= maxTotalHeight else { return .maxHeightReached }
+        guard let gray = GrayBuffer(from: frame) else { return .mismatch }
+        guard let prev = tail else {
+            tail = Tail(image: frame, gray: gray, start: 0, height: h, top: 0, bottom: 0)
             return .firstFrame
         }
+        guard width == frame.width, prev.image.height == h else { return .mismatch }
+        let motion = Motion(previous: prev.gray, current: gray)
+        guard motion.changed else { return .noMovement }
+        guard motion.hasTexture else { return .blankOrLowTexture }
+        guard let delta = motion.displacement() else { return .mismatch }
 
-        guard frame.width == width else { return .mismatch }
-        if totalHeight >= maxTotalHeight { return .maxHeightReached }
-        guard let currGray = GrayBuffer(from: frame) else { return .mismatch }
-
-        let h = min(prevGray.height, currGray.height)
-
-        // Check if the frame barely changed at all.
-        let wholeMAD = bandMAD(
-            prev: prevGray,
-            curr: currGray,
-            prevStartY: Int(Double(h) * 0.16),
-            currStartY: Int(Double(h) * 0.16),
-            bandHeight: max(12, Int(Double(h) * 0.68))
-        )
-        if wholeMAD < 1.2 {
-            return .noMovement
+        // The seam is expressed in previous-frame coordinates. It must never
+        // move behind the committed prefix, even if the sticky margins change.
+        let low = max(prev.start + 1, motion.top + delta)
+        let high = h - motion.bottom
+        guard low < high else { return .mismatch }
+        let seam = max(low, (motion.top + delta + high) / 2)
+        let added = min(delta, maxTotalHeight - totalHeight)
+        let start = seam - delta
+        guard let strip = Self.copyRows(prev.image, prev.start..<seam) else { return .mismatch }
+        var next = frame
+        if added < delta {
+            // At the height cap keep the *first* new rows, never skip ahead.
+            let skip = delta - added
+            let end = h - motion.bottom
+            guard let ctx = Self.context(width, h), start < end - skip else { return .mismatch }
+            ctx.draw(frame, in: CGRect(x: 0, y: 0, width: width, height: h))
+            ctx.clip(to: CGRect(x: 0, y: motion.bottom, width: width, height: end))
+            ctx.draw(frame, in: CGRect(x: 0, y: -skip, width: width, height: h))
+            guard let cropped = ctx.makeImage() else { return .mismatch }
+            next = cropped
         }
+        undo.append(prev)
+        // ScreenCaptureKit frames are large. Keep only recent undo snapshots,
+        // and detach every committed strip from the original backing store.
+        let capacity = max(1, min(8, 64_000_000 / max(1, frame.bytesPerRow * h)))
+        if undo.count > capacity { undo.removeFirst() }
+        strips.append(strip)
+        tail = Tail(image: next, gray: gray, start: start + delta - added,
+                    height: prev.height + added, top: motion.top, bottom: motion.bottom)
+        return .appended(deltaPixels: added)
+    }
 
-        // Reject completely blank / flat solid-color frames where matching is ambiguous.
-        let variance = regionVariance(gray: currGray, startY: Int(Double(h) * 0.2), bandHeight: max(16, Int(Double(h) * 0.6)))
-        if variance < 2.0 {
-            return .blankOrLowTexture
-        }
+    private static func context(_ width: Int, _ height: Int) -> CGContext? {
+        CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                  space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+    }
 
-        // Detect sticky header (top-down) and sticky footer (bottom-up) on first movement.
-        var detectedTop = headerHeight
-        var detectedBottom = footerHeight
-        if !stickyBoundsDetected {
-            detectedTop = detectStickyHeaderHeight(prev: prevGray, curr: currGray, maxScan: Int(Double(h) * 0.22))
-            detectedBottom = detectStickyFooterHeight(prev: prevGray, curr: currGray, maxScan: Int(Double(h) * 0.22))
-        }
-
-        let safeTop = max(detectedTop + 2, Int(Double(h) * 0.02))
-        let safeBottom = max(detectedBottom + 2, Int(Double(h) * 0.02))
-        let usableH = h - safeTop - safeBottom
-        guard usableH >= 40 else { return .mismatch }
-
-        // Place a compact reference band in the lower-middle of the dynamic body zone.
-        let bandHeight = max(24, min(100, Int(Double(usableH) * 0.26)))
-        let refY = max(safeTop, h - safeBottom - bandHeight)
-        let minScroll = max(8, usableH / 50)
-        let maxScroll = min(Int(Double(usableH) * 0.80), refY - safeTop)
-        guard maxScroll >= minScroll else { return .mismatch }
-
-        var bestDY = -1
-        var bestMAD = Double.greatestFiniteMagnitude
-
-        // Coarse pass (step 2px)
-        var dy = minScroll
-        while dy <= maxScroll {
-            let mad = bandMAD(
-                prev: prevGray,
-                curr: currGray,
-                prevStartY: refY,
-                currStartY: refY - dy,
-                bandHeight: bandHeight,
-                rowStride: 2
-            )
-            if mad < bestMAD {
-                bestMAD = mad
-                bestDY = dy
-            }
-            dy += 2
-        }
-
-        // Fine pass around bestDY (1px precision)
-        if bestDY >= 0 {
-            let fineStart = max(minScroll, bestDY - 4)
-            let fineEnd = min(maxScroll, bestDY + 4)
-            for candidateDY in fineStart...fineEnd {
-                let mad = bandMAD(
-                    prev: prevGray,
-                    curr: currGray,
-                    prevStartY: refY,
-                    currStartY: refY - candidateDY,
-                    bandHeight: bandHeight,
-                    rowStride: 1
-                )
-                if mad < bestMAD {
-                    bestMAD = mad
-                    bestDY = candidateDY
-                }
-            }
-        }
-
-        guard bestDY >= minScroll, bestMAD <= 18.0 else {
-            return .mismatch
-        }
-
-        let prevHeaderH = headerHeight
-        let prevFooterH = footerHeight
-        let prevTotalH = totalHeight
-
-        // Commit sticky header/footer split once we confirm the first true scroll delta!
-        if !stickyBoundsDetected {
-            stickyBoundsDetected = true
-            headerHeight = detectedTop
-            footerHeight = detectedBottom
-
-            if headerHeight > 0 {
-                headerImage = firstFrame.cropping(to: CGRect(x: 0, y: 0, width: width, height: headerHeight))
-            } else {
-                headerImage = nil
-            }
-            let initialBodyRect = CGRect(x: 0, y: headerHeight, width: width, height: firstFrame.height - headerHeight - footerHeight)
-            if let initialBody = firstFrame.cropping(to: initialBodyRect) {
-                bodyChunks = [initialBody]
-                bodyHeight = initialBody.height
-            }
-        }
-
-        // Update footer from the latest frame so footer appears ONCE at the very bottom.
-        if footerHeight > 0 {
-            footerImage = frame.cropping(to: CGRect(x: 0, y: frame.height - footerHeight, width: width, height: footerHeight))
-        }
-
-        // Extract ONLY the newly scrolled dynamic body rows ABOVE the sticky footer!
-        let remaining = maxTotalHeight - totalHeight
-        let appendH = min(bestDY, remaining)
-        guard appendH > 0 else { return .maxHeightReached }
-
-        let newStripY = frame.height - footerHeight - appendH
-        guard newStripY >= headerHeight,
-              let strip = frame.cropping(to: CGRect(x: 0, y: newStripY, width: width, height: appendH))
-        else {
-            return .mismatch
-        }
-
-        undoHistory.append(BodyChunk(
-            image: strip,
-            topStaticH: headerHeight,
-            bottomStaticH: footerHeight,
-            prevGray: prevGray,
-            prevHeaderH: prevHeaderH,
-            prevFooterH: prevFooterH,
-            prevTotalHeight: prevTotalH
-        ))
-        bodyChunks.append(strip)
-        bodyHeight += strip.height
-        lastGray = currGray
-        lastFrameRef = frame
-
-        return .appended(deltaPixels: strip.height)
+    private static func copyRows(_ image: CGImage, _ rows: Range<Int>) -> CGImage? {
+        guard let ctx = context(image.width, rows.count),
+              let crop = image.cropping(to: CGRect(x: 0, y: rows.lowerBound, width: image.width, height: rows.count))
+        else { return nil }
+        ctx.draw(crop, in: CGRect(x: 0, y: 0, width: crop.width, height: crop.height))
+        return ctx.makeImage()
     }
 
     public func composeFinalImage() -> CGImage? {
-        guard width > 0, totalHeight > 0 else { return nil }
-        if !stickyBoundsDetected, let first = firstFrameRef, bodyChunks.count == 1 {
-            return first
-        }
-
-        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(
-            data: nil,
-            width: width,
-            height: totalHeight,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: cs,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
-            return nil
-        }
-
-        var cursorFromTop = 0
-        if let header = headerImage {
-            let drawY = totalHeight - cursorFromTop - header.height
-            ctx.draw(header, in: CGRect(x: 0, y: drawY, width: width, height: header.height))
-            cursorFromTop += header.height
-        }
-        for chunk in bodyChunks {
-            let drawY = totalHeight - cursorFromTop - chunk.height
-            ctx.draw(chunk, in: CGRect(x: 0, y: drawY, width: width, height: chunk.height))
-            cursorFromTop += chunk.height
-        }
-        if let footer = footerImage {
-            let drawY = totalHeight - cursorFromTop - footer.height
-            ctx.draw(footer, in: CGRect(x: 0, y: drawY, width: width, height: footer.height))
-        }
-        return ctx.makeImage()
+        if strips.isEmpty { return tail?.image }
+        return compose(width, totalHeight)
     }
 
-    /// Lightweight thumbnail preview so polling never allocates a giant full-resolution stitched image every frame.
     public func incrementalPreviewImage(maxWidth: Int = 220) -> CGImage? {
         guard width > 0, totalHeight > 0 else { return nil }
-        let ratio = min(1.0, CGFloat(maxWidth) / CGFloat(width))
-        let outW = max(16, Int((CGFloat(width) * ratio).rounded()))
-        let outH = max(16, min(1400, Int((CGFloat(totalHeight) * ratio).rounded())))
-        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(
-            data: nil,
-            width: outW,
-            height: outH,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: cs,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
-            return nil
-        }
+        let ratio = min(1, Double(maxWidth) / Double(width), 1400.0 / Double(totalHeight))
+        return compose(max(1, Int(Double(width)*ratio)), max(1, Int(Double(totalHeight)*ratio)))
+    }
 
-        let scaleY = CGFloat(outH) / CGFloat(totalHeight)
-        var cursorFromTop: CGFloat = 0
-        func drawScaled(_ img: CGImage) {
-            let drawH = CGFloat(img.height) * scaleY
-            let drawY = CGFloat(outH) - cursorFromTop - drawH
-            ctx.draw(img, in: CGRect(x: 0, y: drawY, width: CGFloat(outW), height: drawH))
-            cursorFromTop += drawH
+    private func compose(_ w: Int, _ h: Int) -> CGImage? {
+        guard let tail, let ctx = Self.context(w,h),
+              let rest = tail.image.cropping(to: CGRect(x: 0, y: tail.start, width: width, height: tail.image.height-tail.start))
+        else { return nil }
+        var cursor = 0
+        func draw(_ image: CGImage) {
+            let top = cursor * h / totalHeight
+            cursor += image.height
+            let end = cursor * h / totalHeight
+            if end > top { ctx.draw(image, in: CGRect(x: 0, y: h-end, width: w, height: end-top)) }
         }
-        if let h = headerImage { drawScaled(h) }
-        for chunk in bodyChunks { drawScaled(chunk) }
-        if let f = footerImage { drawScaled(f) }
+        for strip in strips { draw(strip) }
+        draw(rest)
+        guard cursor == totalHeight else { return nil }
         return ctx.makeImage()
     }
+}
 
-    // MARK: - Sticky Region Detection
+/// Compare every possible integer displacement. Normalize the residual by the
+/// actual change at the same screen coordinates so blank areas cannot win.
+private struct Motion {
+    let previous: GrayBuffer
+    let current: GrayBuffer
+    let top: Int
+    let bottom: Int
+    let changed: Bool
+    let hasTexture: Bool
+    let columns: [Int]
 
-    private func detectStickyHeaderHeight(prev: GrayBuffer, curr: GrayBuffer, maxScan: Int) -> Int {
-        var staticRows = 0
-        for y in 0..<maxScan {
-            if rowMAD(prev: prev, curr: curr, y: y) < 1.8 {
-                staticRows += 1
-            } else {
-                break
-            }
-        }
-        return staticRows >= 8 ? staticRows : 0
-    }
-
-    private func detectStickyFooterHeight(prev: GrayBuffer, curr: GrayBuffer, maxScan: Int) -> Int {
-        let h = min(prev.height, curr.height)
-        var staticRows = 0
-        for offset in 1...maxScan {
-            let y = h - offset
-            if rowMAD(prev: prev, curr: curr, y: y) < 1.8 {
-                staticRows += 1
-            } else {
-                break
-            }
-        }
-        return staticRows >= 8 ? staticRows : 0
-    }
-
-    private func rowMAD(prev: GrayBuffer, curr: GrayBuffer, y: Int) -> Double {
-        let w = min(prev.sampleWidth, curr.sampleWidth)
-        let pBase = y * prev.sampleWidth
-        let cBase = y * curr.sampleWidth
-        var sum = 0
-        for x in 0..<w {
-            sum += abs(Int(prev.pixels[pBase + x]) - Int(curr.pixels[cBase + x]))
-        }
-        return Double(sum) / Double(max(1, w))
-    }
-
-    private func regionVariance(gray: GrayBuffer, startY: Int, bandHeight: Int) -> Double {
-        let w = gray.sampleWidth
-        var sum: Double = 0
-        var sumSq: Double = 0
-        var count: Double = 0
-        let endY = min(gray.height, startY + bandHeight)
-        var y = max(0, startY)
-        while y < endY {
-            let base = y * w
-            var x = 0
-            while x < w {
-                let v = Double(gray.pixels[base + x])
-                sum += v
-                sumSq += v * v
-                count += 1
-                x += 2
-            }
-            y += 2
-        }
-        guard count > 0 else { return 0 }
-        let mean = sum / count
-        return max(0, sumSq / count - mean * mean)
-    }
-
-    private func bandMAD(
-        prev: GrayBuffer,
-        curr: GrayBuffer,
-        prevStartY: Int,
-        currStartY: Int,
-        bandHeight: Int,
-        rowStride: Int = 2
-    ) -> Double {
-        let w = min(prev.sampleWidth, curr.sampleWidth)
-        guard w > 0, bandHeight > 0 else { return Double.greatestFiniteMagnitude }
-
-        var totalDiff: Int = 0
-        var count: Int = 0
-        var r = 0
-        while r < bandHeight {
-            let py = prevStartY + r
-            let cy = currStartY + r
-            if py >= 0 && py < prev.height && cy >= 0 && cy < curr.height {
-                let pBase = py * prev.sampleWidth
-                let cBase = cy * curr.sampleWidth
-                for x in 0..<w {
-                    totalDiff += abs(Int(prev.pixels[pBase + x]) - Int(curr.pixels[cBase + x]))
+    init(previous p: GrayBuffer, current c: GrayBuffer) {
+        previous = p
+        current = c
+        let w = p.sampleWidth, h = p.height
+        var changes = [Int](repeating: 0, count: w)
+        var first = h, last = -1, textured = 0
+        for y in 0..<h {
+            var count = 0
+            for x in 0..<w {
+                let i = y*w+x
+                if y > 0 && abs(Int(c.pixels[i])-Int(c.pixels[i-w])) > 4 { textured += 1 }
+                if abs(Int(p.pixels[i])-Int(c.pixels[i])) > 4 {
+                    changes[x] += 1
                     count += 1
                 }
             }
-            r += rowStride
+            if count >= max(2, w/40) { first = min(first,y); last = y }
         }
+        columns = (0..<w).filter { changes[$0] >= max(2,h/200) }
+        changed = last - first >= 3 && columns.count >= max(3,w/30)
+        hasTexture = textured >= max(8,w/2)
+        top = min(first, h/4)
+        bottom = min(h-1-last, h/4)
+    }
 
-        guard count > 0 else { return Double.greatestFiniteMagnitude }
-        return Double(totalDiff) / Double(count)
+    func displacement() -> Int? {
+        let body = previous.height - bottom - top
+        let maxShift = body - max(16,body/5)
+        guard maxShift >= 1 else { return nil }
+        let coarseColumns = stride(from: 0, to: columns.count, by: max(1, columns.count/24)).map { columns[$0] }
+        func score(_ d: Int, _ xs: [Int], _ step: Int) -> Double {
+            var residual = 0, movement = 0, evidence = 0
+            let w = previous.sampleWidth
+            var y = top + max(0,-d)
+            while y < top+body-max(0,d) {
+                let a = (y+d)*w, b = y*w
+                var rowMovement = 0
+                for x in xs {
+                    let old = Int(previous.pixels[a+x]), new = Int(current.pixels[b+x])
+                    residual += min(64, abs(old-new))
+                    rowMovement += min(64, abs(old-Int(current.pixels[a+x])))
+                    rowMovement += min(64, abs(new-Int(previous.pixels[b+x])))
+                }
+                if rowMovement >= xs.count { evidence += 1 }
+                movement += rowMovement
+                y += step
+            }
+            guard evidence >= 3, movement > 0 else { return .infinity }
+            return 2*Double(residual)/Double(movement)
+        }
+        // A low residual on two white bands does not establish a match.
+        // Require visible, aligned vertical detail on the final candidates.
+        func hasAlignedDetail(_ d: Int) -> Bool {
+            let w = previous.sampleWidth
+            var detailedRows = 0
+            for y in (top+1)..<(top+body-d) {
+                let a = (y+d)*w, b = y*w
+                var hits = 0
+                for x in columns {
+                    let p = Int(previous.pixels[a+x]) - Int(previous.pixels[a+x-w])
+                    let c = Int(current.pixels[b+x]) - Int(current.pixels[b+x-w])
+                    if abs(p) > 4 && abs(c) > 4 && (p > 0) == (c > 0) { hits += 1 }
+                }
+                if hits >= max(1,columns.count/32) { detailedRows += 1 }
+                if detailedRows >= 3 { return true }
+            }
+            return false
+        }
+        var ranked = [(d: Int, error: Double)]()
+        for d in 1...maxShift {
+            let error = score(d, coarseColumns, max(1,(body-d)/84))
+            if error.isFinite { ranked.append((d,error)) }
+        }
+        ranked.sort { $0.error < $1.error }
+        var best = Double.infinity, runner = Double.infinity, shift = 0
+        for candidate in ranked.prefix(8) where hasAlignedDetail(candidate.d) {
+            let error = score(candidate.d, columns, 1)
+            if error < best {
+                runner = best
+                best = error
+                shift = candidate.d
+            } else { runner = min(runner,error) }
+        }
+        // Repetitive lists can match multiple offsets perfectly. Reject ties
+        // instead of inventing missing rows or duplicating a whole period.
+        guard best < 0.36, runner > best*1.12 + 0.012 else { return nil }
+        // A reverse scroll on a regularly spaced list may look like a weak
+        // forward match. Compare both directions before committing any pixels.
+        var reverse = [(d: Int, error: Double)]()
+        for d in 1...maxShift {
+            let error = score(-d, coarseColumns, max(1,(body-d)/84))
+            if error < 0.50 { reverse.append((-d,error)) }
+        }
+        for candidate in reverse.sorted(by: { $0.error < $1.error }).prefix(5) {
+            if score(candidate.d, columns, 1) <= best*1.12 + 0.012 { return nil }
+        }
+        return shift
     }
 }
 
