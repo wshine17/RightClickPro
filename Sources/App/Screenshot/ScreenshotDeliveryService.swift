@@ -2,6 +2,7 @@ import AppKit
 import CoreGraphics
 import Darwin
 import Foundation
+import UniformTypeIdentifiers
 
 // MARK: - Intent & Result Models
 
@@ -328,6 +329,8 @@ public final class ScreenshotDeliveryService: @unchecked Sendable {
         }
         let baseName = config.filenameFormat.makeBaseName()
         panel.nameFieldStringValue = "\(baseName).\(config.defaultFormat.rawValue)"
+        panel.allowedContentTypes = config.defaultFormat == .jpg ? [.jpeg, .png] : [.png, .jpeg]
+        panel.allowsOtherFileTypes = false
         panel.canCreateDirectories = true
         NSApp.activate(ignoringOtherApps: true)
 
@@ -336,13 +339,15 @@ public final class ScreenshotDeliveryService: @unchecked Sendable {
             return
         }
 
-        let ext = rawURL.pathExtension.lowercased()
-        let format: ScreenshotFormat = (ext == "jpg" || ext == "jpeg") ? .jpg : .png
-        let finalURL: URL
-        if ext == "jpg" || ext == "jpeg" || ext == "png" {
-            finalURL = rawURL
-        } else {
-            finalURL = rawURL.deletingPathExtension().appendingPathExtension(format.rawValue)
+        // Never rewrite the path after the system panel checked for an overwrite.
+        let finalURL = rawURL
+        let format: ScreenshotFormat
+        switch finalURL.pathExtension.lowercased() {
+        case "jpg", "jpeg": format = .jpg
+        case "png": format = .png
+        default:
+            ToastHUD.show("请使用 PNG 或 JPG 扩展名，未写入文件", duration: 3.0)
+            return
         }
 
         fileQueue.async {

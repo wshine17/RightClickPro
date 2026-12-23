@@ -112,4 +112,41 @@ func checkOverlayWindow() {
         assertEqual(selections, [CGRect(x:130,y:150,width:185,height:135)], useKeyboard ? "S reuses selection" : "Toolbar reuses selection")
         assertTrue(!finished, "Scrolling never delivers an intermediate screenshot")
     }
+
+    // Review must not touch a real pasteboard or folder, even on repeated clicks.
+    let longImage = StitchRegression.viewport(.fine,0,1500,width:640)
+    var results = [CGImage]()
+    for cancel in [true, false] {
+        let editor = ImageAnnotatorWindowController(cgImage: longImage, sourceURL: nil) { results.append($0) }
+        let host = editor.window!.contentView!
+        let bar = host.subviews.compactMap { $0 as? ScreenshotToolbarView }.first!
+        let scroll = host.subviews.compactMap { $0 as? NSScrollView }.first!
+        let surface = scroll.documentView!
+        assertTrue(results.isEmpty, "Opening a long screenshot does not deliver")
+        if cancel {
+            editor.toolbarDidCancel(bar)
+            editor.toolbarDidConfirm(bar)
+            assertTrue(results.isEmpty, "Closing the review discards the original")
+            continue
+        }
+        editor.toolbar(bar, didSelectTool: .solidRedact)
+        func pointer(_ type: NSEvent.EventType, _ x: CGFloat, _ y: CGFloat) -> NSEvent {
+            NSEvent.mouseEvent(with: type, location: surface.convert(CGPoint(x:x,y:y), to:nil),
+                modifierFlags: [], timestamp: 1, windowNumber: editor.window!.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+        }
+        surface.mouseDown(with: pointer(.leftMouseDown,20,1300))
+        surface.mouseDragged(with: pointer(.leftMouseDragged,190,1400))
+        surface.mouseUp(with: pointer(.leftMouseUp,190,1400))
+        assertTrue(results.isEmpty, "Redaction stays in memory before confirmation")
+        editor.toolbarDidConfirm(bar)
+        editor.toolbarDidConfirm(bar)
+        assertEqual(results.count,1,"Review confirms exactly once")
+        let output = results[0]
+        let a = ScreenCaptureEngine.samplePixelColor(in: output,pixelX:75,pixelY:150)!
+        let b = ScreenCaptureEngine.samplePixelColor(in: output,pixelX:120,pixelY:150)!
+        assertTrue(output.width == 640 && output.height == 1500 && a == b &&
+            StitchRegression.pixels(output) != StitchRegression.pixels(longImage),
+            "Confirmation exports the redacted full-resolution result")
+    }
 }

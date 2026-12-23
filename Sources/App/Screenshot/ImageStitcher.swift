@@ -21,6 +21,7 @@ public final class ImageStitcher {
         let height: Int
         let top: Int
         let bottom: Int
+        let bodyColumns: Range<Int>
     }
 
     private var strips: [CGImage] = []
@@ -28,6 +29,7 @@ public final class ImageStitcher {
     private var tail: Tail?
     private let maxTotalHeight: Int
     public var width: Int { tail?.image.width ?? 0 }
+    public var bodyColumns: Range<Int> { tail?.bodyColumns ?? 0..<0 }
     public var totalHeight: Int { tail?.height ?? 0 }
     public var headerHeight: Int { tail?.top ?? 0 }
     public var footerHeight: Int { tail?.bottom ?? 0 }
@@ -61,7 +63,7 @@ public final class ImageStitcher {
         guard !atLimit, h <= maxTotalHeight else { return .maxHeightReached }
         guard let gray = GrayBuffer(from: frame) else { return .mismatch }
         guard let prev = tail else {
-            tail = Tail(image: frame, gray: gray, start: 0, height: h, top: 0, bottom: 0)
+            tail = Tail(image: frame, gray: gray, start: 0, height: h, top: 0, bottom: 0, bodyColumns: 0..<frame.width)
             return .firstFrame
         }
         guard width == frame.width, prev.image.height == h else { return .mismatch }
@@ -75,7 +77,11 @@ public final class ImageStitcher {
         let low = max(prev.start + 1, motion.top + delta)
         let high = h - motion.bottom
         guard low < high else { return .mismatch }
-        let seam = max(low, (motion.top + delta + high) / 2)
+        let seam = motion.seam(shift: delta, low: low, high: high)
+        // Never remove columns where an earlier frame showed moving content.
+        let detected = motion.bodyColumns(old: prev.image, new: frame)
+        let body = strips.isEmpty ? detected :
+            min(prev.bodyColumns.lowerBound, detected.lowerBound)..<max(prev.bodyColumns.upperBound, detected.upperBound)
         let added = min(delta, maxTotalHeight - totalHeight)
         let start = seam - delta
         guard let strip = Self.copyRows(prev.image, prev.start..<seam) else { return .mismatch }
@@ -98,7 +104,7 @@ public final class ImageStitcher {
         if undo.count > capacity { undo.removeFirst() }
         strips.append(strip)
         tail = Tail(image: next, gray: gray, start: start + delta - added,
-                    height: prev.height + added, top: motion.top, bottom: motion.bottom)
+                    height: prev.height + added, top: motion.top, bottom: motion.bottom, bodyColumns: body)
         return .appended(deltaPixels: added)
     }
 
@@ -116,27 +122,31 @@ public final class ImageStitcher {
         return ctx.makeImage()
     }
 
-    public func composeFinalImage() -> CGImage? {
+    public func composeFinalImage(trimSidebar: Bool = true) -> CGImage? {
         if strips.isEmpty { return tail?.image }
-        return compose(width, totalHeight)
+        let columns = trimSidebar ? bodyColumns : 0..<width
+        return compose(columns.count, totalHeight, columns: columns)
     }
 
-    public func incrementalPreviewImage(maxWidth: Int = 220) -> CGImage? {
+    public func incrementalPreviewImage(maxWidth: Int = 220, trimSidebar: Bool = true) -> CGImage? {
         guard width > 0, totalHeight > 0 else { return nil }
-        let ratio = min(1, Double(maxWidth) / Double(width), 1400.0 / Double(totalHeight))
-        return compose(max(1, Int(Double(width)*ratio)), max(1, Int(Double(totalHeight)*ratio)))
+        let columns = trimSidebar ? bodyColumns : 0..<width
+        let ratio = min(1, Double(maxWidth) / Double(columns.count), 1400.0 / Double(totalHeight))
+        return compose(max(1, Int(Double(columns.count)*ratio)), max(1, Int(Double(totalHeight)*ratio)), columns: columns)
     }
 
-    private func compose(_ w: Int, _ h: Int) -> CGImage? {
+    private func compose(_ w: Int, _ h: Int, columns: Range<Int>) -> CGImage? {
         guard let tail, let ctx = Self.context(w,h),
               let rest = tail.image.cropping(to: CGRect(x: 0, y: tail.start, width: width, height: tail.image.height-tail.start))
         else { return nil }
+        let scaleX = CGFloat(w) / CGFloat(columns.count)
+        let left = -CGFloat(columns.lowerBound) * scaleX
         var cursor = 0
         func draw(_ image: CGImage) {
             let top = cursor * h / totalHeight
             cursor += image.height
             let end = cursor * h / totalHeight
-            if end > top { ctx.draw(image, in: CGRect(x: 0, y: h-end, width: w, height: end-top)) }
+            if end > top { ctx.draw(image, in: CGRect(x: left, y: CGFloat(h-end), width: CGFloat(width)*scaleX, height: CGFloat(end-top))) }
         }
         for strip in strips { draw(strip) }
         draw(rest)
@@ -161,8 +171,23 @@ private struct Motion {
         current = c
         let w = p.sampleWidth, h = p.height
         var changes = [Int](repeating: 0, count: w)
+        // An animated solid bar (e.g. a changing background under a composer)
+        // may change every column without moving the document. Ignore only
+        // contiguous, uniform edge bands, never arbitrary blank lines inside.
+        func flatEdge(_ start: Int, _ stride: Int) -> Int {
+            let a = Int(p.pixels[start*w]), b = Int(c.pixels[start*w])
+            guard abs(a-b) > 4 else { return 0 }
+            var n = 0
+            while n < h/3 {
+                let i = (start + stride*n)*w
+                if (0..<w).contains(where: { abs(Int(p.pixels[i+$0])-a) > 3 || abs(Int(c.pixels[i+$0])-b) > 3 }) { break }
+                n += 1
+            }
+            return n >= 4 && n < h/3 ? n : 0
+        }
+        let firstRow = flatEdge(0, 1), endRow = h-flatEdge(h-1, -1)
         var first = h, last = -1, textured = 0
-        for y in 0..<h {
+        for y in firstRow..<endRow {
             var count = 0
             for x in 0..<w {
                 let i = y*w+x
@@ -177,8 +202,95 @@ private struct Motion {
         columns = (0..<w).filter { changes[$0] >= max(2,h/200) }
         changed = last - first >= 3 && columns.count >= max(3,w/30)
         hasTexture = textured >= max(8,w/2)
-        top = min(first, h/4)
-        bottom = min(h-1-last, h/4)
+        top = min(first, h*45/100)
+        bottom = min(h-1-last, h*45/100)
+    }
+
+    // Prefer a quiet, aligned band close to the centre of the overlap.
+    // A moving caret or hover highlight should not be split across two frames.
+    func seam(shift: Int, low: Int, high: Int) -> Int {
+        let mid = (top + shift + high)/2, w = previous.sampleWidth
+        let radius = min(36, (high-mid)/2)
+        var best = Int.max, chosen = mid
+        for y in max(low, mid-radius)...min(high-1, max(low,mid+radius)) {
+            var cost = abs(y-mid)
+            for x in columns {
+                let i = y*w+x, j = i-shift*w
+                cost += abs(Int(previous.pixels[i])-Int(current.pixels[j])) * 4
+                cost += min(16, abs(Int(previous.pixels[i])-Int(previous.pixels[i-w])))
+            }
+            if cost < best { best = cost; chosen = y }
+        }
+        return chosen
+    }
+
+    // Measure edges at native X resolution. Only remove a stationary, textured
+    // panel. Blank page gutters and ordinary paragraph indents must survive.
+    func bodyColumns(old: CGImage, new: CGImage) -> Range<Int> {
+        let w = old.width, h = old.height - top - bottom
+        let full = 0..<w
+        guard w >= 96, h >= 32, let first = columns.first, let last = columns.last else { return full }
+        let inspectPanels = first >= previous.sampleWidth/16 || last < previous.sampleWidth*15/16
+        let rail = min(32, max(8,w/20))
+        let span = inspectPanels ? w : rail
+        let rows = min(320,h)
+        func sample(_ image: CGImage) -> [UInt8]? {
+            guard let ctx = CGContext(data: nil, width: span, height: rows, bitsPerComponent: 8,
+                    bytesPerRow: span, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0),
+                  let data = ctx.data else { return nil }
+            ctx.interpolationQuality = .none
+            let scale = CGFloat(rows)/CGFloat(h)
+            ctx.draw(image, in: CGRect(x: CGFloat(span-w), y: -CGFloat(bottom)*scale, width: CGFloat(w),
+                                       height: CGFloat(old.height)*scale))
+            return Array(UnsafeBufferPointer(start: data.assumingMemoryBound(to: UInt8.self), count: span*rows))
+        }
+        guard let a = sample(old), let b = sample(new) else { return full }
+        // A scrollbar thumb moves down while the page moves up. Look for a
+        // narrow block moving on an otherwise flat track at the right edge.
+        func thumb(_ buf: [UInt8], x: Int) -> Range<Int>? {
+            let track = Int(buf[x])
+            var start = 0, end = 0
+            for y in 1..<rows {
+                let diff = abs(Int(buf[y*span+x]) - track)
+                if diff < 12 { continue }
+                if start == 0 { start = y }
+                else if end != y { return nil }
+                end = y+1
+            }
+            guard end < rows, end-start >= 5, end-start <= rows/2 else { return nil }
+            return start..<end
+        }
+        func scrollbarWidth() -> Int {
+            var run = 0
+            for i in 0..<rail {
+                let x = span-1-i
+                if let oldThumb = thumb(a,x:x), let newThumb = thumb(b,x:x),
+                   newThumb.lowerBound > oldThumb.lowerBound, abs(oldThumb.count-newThumb.count) <= 2 {
+                    run += 1
+                } else if run >= 3 { return i }
+                else if i >= min(10,rail/2) { return 0 }
+                else { run = 0 }
+            }
+            return run >= 3 ? rail : 0
+        }
+        func edge(fromRight: Bool) -> Int {
+            guard inspectPanels else { return 0 }
+            var detail = 0, end = 0
+            for n in 0..<(w*45/100) {
+                let x = fromRight ? w-1-n : n
+                var changes = 0, edges = 0
+                for y in 0..<rows {
+                    let i = y*w+x
+                    if abs(Int(a[i])-Int(b[i])) > 4 { changes += 1 }
+                    if y > 0 && abs(Int(a[i])-Int(a[i-w])) > 10 { edges += 1 }
+                }
+                if changes > 0 { break }
+                if edges >= 3 { detail += 1; end = n+1 }
+            }
+            return end >= w/14 && detail >= max(6, end/10) ? end : 0
+        }
+        let left = edge(fromRight: false), right = max(edge(fromRight: true), scrollbarWidth())
+        return w-left-right >= max(48,w/3) ? left..<(w-right) : full
     }
 
     func displacement() -> Int? {

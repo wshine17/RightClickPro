@@ -26,6 +26,7 @@ public final class ScrollingCaptureController: @unchecked Sendable {
     private var paused = false
     private var lastWheelTime: TimeInterval = 0
     private var failedSamples = 0
+    private var unalignedTicks = 0
     private var unchangedTicks = 0
 
     private init() {}
@@ -36,7 +37,7 @@ public final class ScrollingCaptureController: @unchecked Sendable {
             return
         }
         ScreenshotOverlayController.shared.startRegionSelection(
-            hint: "框选需要滚动长截图的区域（推荐避开侧边栏）· F 全屏 · Esc 取消"
+            hint: "框选滚动正文，固定侧栏可自动裁去 · F 全屏 · Esc 取消"
         ) { [weak self] display, localRect in
             self?.startFromSelection(display: display, localRect: localRect, saveDirectory: saveDirectory)
         }
@@ -64,6 +65,7 @@ public final class ScrollingCaptureController: @unchecked Sendable {
         finishRequested = false
         paused = false
         failedSamples = 0
+        unalignedTicks = 0
         sessionID &+= 1
         let mySession = sessionID
         stitchQueue.async { self.stitcher.reset() }
@@ -122,7 +124,8 @@ public final class ScrollingCaptureController: @unchecked Sendable {
                 cfg.captureResolution = .best
                 cfg.colorSpaceName = CGColorSpace.sRGB
                 self.cachedStreamConfig = cfg
-                self.resumeSampling()
+                if self.finishRequested { self.sampleFrame() }
+                else { self.resumeSampling() }
             } catch {
                 guard self.isActive && self.sessionID == mySession else { return }
                 self.cancelCapture()
@@ -135,6 +138,7 @@ public final class ScrollingCaptureController: @unchecked Sendable {
         guard isActive, cachedFilter != nil, !finishRequested else { return }
         paused = false
         failedSamples = 0
+        unalignedTicks = 0
         unchangedTicks = 0
         panelWindow?.setPaused(false)
         panelWindow?.updateHint("向下滚动，保持前后画面重叠")
@@ -163,7 +167,7 @@ public final class ScrollingCaptureController: @unchecked Sendable {
                 self.isSampling = false
                 self.failedSamples += 1
                 if self.finishRequested || self.failedSamples >= 3 {
-                    self.pauseSampling("取帧失败，可继续或保存已有部分")
+                    self.pauseSampling("取帧失败，继续或预览已有部分")
                 }
             }
         }
@@ -177,10 +181,10 @@ public final class ScrollingCaptureController: @unchecked Sendable {
             let result = s.appendFrame(img)
             let preview: CGImage?
             switch result {
-            case .firstFrame, .appended: preview = s.incrementalPreviewImage()
+            case .firstFrame, .appended: preview = s.incrementalPreviewImage(trimSidebar: false)
             default: preview = nil
             }
-            let w = s.width, h = s.totalHeight, count = s.frameCount
+            let w = s.width, columns = s.bodyColumns, h = s.totalHeight, count = s.frameCount
             let canUndo = s.canUndoLastAppend, limit = s.atLimit
             DispatchQueue.main.async {
                 guard self.isActive, self.sessionID == id else { return }
@@ -188,30 +192,38 @@ public final class ScrollingCaptureController: @unchecked Sendable {
                 switch result {
                 case .firstFrame, .appended:
                     self.unchangedTicks = 0
+                    self.unalignedTicks = 0
                     self.failedSamples = 0
-                    self.panelWindow?.updateStatus(width: w, height: h, frames: count, preview: preview,
+                    self.panelWindow?.updateStatus(width: w, columns: columns, height: h, frames: count, preview: preview,
                         hint: "向下滚动，保持前后画面重叠", canUndo: canUndo)
                 case .noMovement:
                     self.failedSamples = 0
+                    if self.unalignedTicks > 0 { self.panelWindow?.updateHint("已回到接缝，可继续向下滚动") }
+                    self.unalignedTicks = 0
                     self.unchangedTicks += 1
                     if self.isAutoScrolling && self.unchangedTicks >= 15 {
-                        self.stopAutoScroll()
-                        self.panelWindow?.updateHint("画面未变化，可手动滚动或完成")
+                        self.pauseSampling("画面未变化，继续或预览已有部分")
+                        return
                     }
                 case .blankOrLowTexture, .mismatch:
                     self.failedSamples = 0
                     self.unchangedTicks = 0
-                    self.stopAutoScroll()
-                    self.panelWindow?.updateHint("未对齐，请稍向上回滚再慢慢下滚")
+                    self.unalignedTicks += 1
+                    // Retry transient animation frames without advancing the wheel.
                     if final {
-                        self.pauseSampling("末帧未对齐，继续或保存已有部分")
-                        return
+                        self.pauseSampling("末帧未对齐，继续或预览已有部分")
+                    } else if self.finishRequested {
+                        self.sampleFrame()
+                    } else if self.unalignedTicks >= 3 {
+                        self.stopAutoScroll()
+                        self.panelWindow?.updateHint("未对齐，请向上回滚再慢慢下滚")
                     }
+                    return
                 case .maxHeightReached: break
                 }
                 if limit {
                     if self.finishRequested { self.completeCapture() }
-                    else { self.pauseSampling("已达到高度上限，请完成", allowResume: false) }
+                    else { self.pauseSampling("已达到高度上限，请预览", allowResume: false) }
                     return
                 }
                 if final { self.completeCapture(); return }
@@ -239,11 +251,11 @@ public final class ScrollingCaptureController: @unchecked Sendable {
         stitchQueue.async {
             let s = self.stitcher
             _ = s.undoLastAppend()
-            let preview = s.incrementalPreviewImage()
-            let w = s.width, h = s.totalHeight, count = s.frameCount, canUndo = s.canUndoLastAppend
+            let preview = s.incrementalPreviewImage(trimSidebar: false)
+            let w = s.width, columns = s.bodyColumns, h = s.totalHeight, count = s.frameCount, canUndo = s.canUndoLastAppend
             DispatchQueue.main.async {
                 guard self.isActive, self.paused, self.sessionID == id else { return }
-                self.panelWindow?.updateStatus(width: w, height: h, frames: count, preview: preview,
+                self.panelWindow?.updateStatus(width: w, columns: columns, height: h, frames: count, preview: preview,
                     hint: "已撤销，回滚到接缝后点继续", canUndo: canUndo)
             }
         }
@@ -302,7 +314,7 @@ public final class ScrollingCaptureController: @unchecked Sendable {
         guard isActive, !finishRequested else { return }
         stopAutoScroll()
         stopSamplingTimer()
-        if paused || cachedFilter == nil { completeCapture(); return }
+        if paused { completeCapture(); return }
         finishRequested = true
         panelWindow?.updateHint("正在核对最后一帧…")
         sampleFrame()
@@ -311,6 +323,7 @@ public final class ScrollingCaptureController: @unchecked Sendable {
     private func completeCapture() {
         // Bump sessionID immediately so any in-flight frame capture is discarded.
         sessionID &+= 1
+        let trimSidebar = panelWindow?.trimSidebar ?? true
         let targetDir = saveDirectory
         saveDirectory = nil
         stopTimersAndChrome()
@@ -319,18 +332,15 @@ public final class ScrollingCaptureController: @unchecked Sendable {
         cachedStreamConfig = nil
 
         stitchQueue.async {
-            let finalImage = self.stitcher.composeFinalImage()
+            let finalImage = self.stitcher.composeFinalImage(trimSidebar: trimSidebar)
             self.stitcher.reset()
             DispatchQueue.main.async {
                 guard let img = finalImage else {
                     ToastHUD.show("未捕获到有效长图")
                     return
                 }
-                // Deliver strictly ONCE following the unified save/copy/history rules.
-                let intent: ScreenshotDeliveryIntent = targetDir.map { .finderFolderOverride($0) } ?? .defaultComplete
-                ScreenshotDeliveryService.shared.deliver(image: img, intent: intent)
-                // Opening annotator window itself does NOT save or copy again.
-                ImageAnnotatorWindowController.present(cgImage: img, sourceURL: nil)
+                // Only the reviewed, rendered result may leave memory.
+                ImageAnnotatorWindowController.reviewLongScreenshot(img, saveDirectory: targetDir)
             }
         }
     }
@@ -374,6 +384,9 @@ private final class ScrollRegionBorderWindow: NSWindow {
 }
 
 private final class ScrollControlPanelWindow: NSPanel {
+    private let trimButton = NSButton(checkboxWithTitle: "自动裁去侧栏和滚动条", target: nil, action: nil)
+    var trimSidebar: Bool { trimButton.state == .on }
+    private var previewData: (image: CGImage, width: Int, columns: Range<Int>, height: Int, count: Int)?
     private let statsLabel = NSTextField(labelWithString: "准备中…")
     private let hintLabel = NSTextField(labelWithString: "请缓慢向下滚动页面")
     private let previewView = NSImageView()
@@ -391,7 +404,7 @@ private final class ScrollControlPanelWindow: NSPanel {
         onCancel: @escaping () -> Void
     ) {
         let width: CGFloat = 220
-        let height: CGFloat = 372
+        let height: CGFloat = 396
         let shadowPad: CGFloat = 18
         let screenFrame = NSScreen.screens.first(where: { $0.frame.intersects(targetRect) })?.visibleFrame
             ?? NSScreen.main?.visibleFrame
@@ -480,7 +493,7 @@ private final class ScrollControlPanelWindow: NSPanel {
 
         let finishBtn = ClosureButton(action: onFinish)
         finishBtn.isBordered = false
-        finishBtn.title = "完成"
+        finishBtn.title = "预览与标注"
         finishBtn.font = .systemFont(ofSize: 12, weight: .semibold)
         finishBtn.contentTintColor = .white
         finishBtn.wantsLayer = true
@@ -505,7 +518,12 @@ private final class ScrollControlPanelWindow: NSPanel {
         bottomBtnRow.distribution = .fillEqually
         bottomBtnRow.spacing = 6
 
-        let root = NSStackView(views: [titleLabel, statsLabel, hintLabel, previewView, autoScrollButton, auxRow, bottomBtnRow])
+        trimButton.font = .systemFont(ofSize: 11)
+        trimButton.state = .on
+        trimButton.target = self
+        trimButton.action = #selector(refreshPreview)
+        trimButton.toolTip = "裁去检测到的固定侧栏或滚动条，取消勾选可保留完整选区"
+        let root = NSStackView(views: [titleLabel, statsLabel, hintLabel, previewView, trimButton, autoScrollButton, auxRow, bottomBtnRow])
         root.orientation = .vertical
         root.alignment = .leading
         root.spacing = 6
@@ -528,18 +546,32 @@ private final class ScrollControlPanelWindow: NSPanel {
         contentView = container
     }
 
-    func updateStatus(width: Int, height: Int, frames: Int, preview: CGImage?, hint: String, canUndo: Bool) {
-        statsLabel.stringValue = "\(width) × \(height) px  ·  \(frames) 帧"
+    func updateStatus(width: Int, columns: Range<Int>, height: Int, frames: Int, preview: CGImage?, hint: String, canUndo: Bool) {
         hintLabel.stringValue = hint
         undoButton.isEnabled = canUndo
         undoButton.alphaValue = canUndo ? 1.0 : 0.45
-        if let cg = preview {
-            previewView.image = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+        if let preview {
+            previewData = (preview, width, columns, height, frames)
+            refreshPreview()
         }
+    }
+
+    @objc private func refreshPreview() {
+        guard let p = previewData else { return }
+        let cols = trimSidebar ? p.columns : 0..<p.width
+        let scale = CGFloat(p.image.width) / CGFloat(p.width)
+        let rect = CGRect(x: CGFloat(cols.lowerBound)*scale, y: 0,
+                          width: CGFloat(cols.count)*scale, height: CGFloat(p.image.height))
+        let image = p.image.cropping(to: rect.integral) ?? p.image
+        previewView.image = NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
+        statsLabel.stringValue = "\(cols.count) × \(p.height) px  ·  \(p.count) 帧"
+        trimButton.title = p.columns.count < p.width ? "裁去已检测的固定区域" : "自动裁去侧栏和滚动条"
     }
 
     func clearPreview() {
         statsLabel.stringValue = "准备中…"
+        previewData = nil
+        trimButton.title = "自动裁去侧栏和滚动条"
         previewView.image = nil
         undoButton.isEnabled = false
     }

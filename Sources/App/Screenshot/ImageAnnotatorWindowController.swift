@@ -29,7 +29,21 @@ public final class ImageAnnotatorWindowController: NSWindowController {
     }
 
     public static func present(cgImage: CGImage, sourceURL: URL?) {
-        let controller = ImageAnnotatorWindowController(cgImage: cgImage, sourceURL: sourceURL)
+        show(ImageAnnotatorWindowController(cgImage: cgImage, sourceURL: sourceURL))
+    }
+
+    static func reviewLongScreenshot(_ image: CGImage, saveDirectory: URL?) {
+        let intent: ScreenshotDeliveryIntent = saveDirectory.map { .finderFolderOverride($0) } ?? .defaultComplete
+        let controller = ImageAnnotatorWindowController(cgImage: image, sourceURL: nil) { edited in
+            ScreenshotDeliveryService.shared.deliver(image: edited, intent: intent)
+        }
+        controller.window?.title = saveDirectory == nil
+            ? "长截图预览 · 可先打码，按回车完成 · 关闭窗口放弃"
+            : "长截图预览 · 按回车保存到访达指定目录 · 关闭窗口放弃"
+        show(controller)
+    }
+
+    private static func show(_ controller: ImageAnnotatorWindowController) {
         activeControllers.append(controller)
         controller.showWindow(nil)
         controller.window?.makeKeyAndOrderFront(nil)
@@ -38,13 +52,18 @@ public final class ImageAnnotatorWindowController: NSWindowController {
 
     private let baseImage: CGImage
     private let sourceURL: URL?
-    private let toolbar = ScreenshotToolbarView(showSaveAndCancel: true, showPinButton: true, confirmTitle: "复制")
+    private let toolbar: ScreenshotToolbarView
+    private let reviewCompletion: ((CGImage) -> Void)?
+    private var reviewClosed = false
     private let scrollView = NSScrollView()
     private let canvas: StandaloneAnnotationCanvas
     private let zoomLabel = NSTextField(labelWithString: "100%")
 
-    public init(cgImage: CGImage, sourceURL: URL?) {
-        let compatible = (try? AnnotationRenderer.makeCompatibleRGBImage(cgImage)) ?? cgImage
+    public init(cgImage: CGImage, sourceURL: URL?, reviewCompletion: ((CGImage) -> Void)? = nil) {
+        self.reviewCompletion = reviewCompletion
+        self.toolbar = ScreenshotToolbarView(confirmTitle: reviewCompletion == nil ? "复制" : "完成")
+        // The stitcher already outputs RGB. Avoid duplicating a long image just for display.
+        let compatible = reviewCompletion == nil ? ((try? AnnotationRenderer.makeCompatibleRGBImage(cgImage)) ?? cgImage) : cgImage
         self.baseImage = compatible
         self.sourceURL = sourceURL
         self.canvas = StandaloneAnnotationCanvas(baseImage: compatible)
@@ -142,7 +161,19 @@ public final class ImageAnnotatorWindowController: NSWindowController {
         ])
 
         window.contentView = container
-        resetZoomToFit()
+        if reviewCompletion != nil {
+            window.minSize = NSSize(width: max(minW, toolbar.fittingSize.width + 24), height: minH)
+            canvas.onConfirm = { [weak self] in self?.confirmReview() }
+            canvas.onCancel = { [weak self] in self?.close() }
+            container.layoutSubtreeIfNeeded()
+            let fitWidth = max(1, scrollView.contentSize.width - 16) / CGFloat(baseImage.width)
+            canvas.zoomScale = min(1,fitWidth)
+            zoomLabel.stringValue = "\(Int((canvas.zoomScale * 100).rounded()))%"
+            canvas.scroll(NSPoint(x: 0, y: max(0,canvas.bounds.height - scrollView.contentSize.height)))
+            window.makeFirstResponder(canvas)
+        } else {
+            resetZoomToFit()
+        }
     }
 
     @available(*, unavailable)
@@ -181,6 +212,7 @@ public final class ImageAnnotatorWindowController: NSWindowController {
 
 extension ImageAnnotatorWindowController: NSWindowDelegate {
     public func windowWillClose(_ notification: Notification) {
+        reviewClosed = true
         Self.activeControllers.removeAll { $0 === self }
     }
 }
@@ -227,7 +259,15 @@ extension ImageAnnotatorWindowController: ScreenshotToolbarDelegate {
         close()
     }
 
+    private func confirmReview() {
+        guard !reviewClosed, let reviewCompletion, let result = renderOutputStrict() else { return }
+        reviewClosed = true
+        close()
+        reviewCompletion(result)
+    }
+
     public func toolbarDidConfirm(_ toolbar: ScreenshotToolbarView) {
+        if reviewCompletion != nil { confirmReview(); return }
         guard let img = renderOutputStrict() else { return }
         ScreenCaptureEngine.copyImageToPasteboard(img)
         ToastHUD.show("已复制标注图片")
@@ -243,6 +283,8 @@ private final class StandaloneAnnotationCanvas: NSView {
     var activeTool: AnnotationTool = .rectangle
     var activeColorHex: String = "#FF3B30"
     var activeLineWidth: CGFloat = 3.5
+    var onConfirm: (() -> Void)?
+    var onCancel: (() -> Void)?
     var onUndoRedoChange: ((Bool, Bool) -> Void)?
 
     var zoomScale: CGFloat = 1.0 {
@@ -410,6 +452,12 @@ private final class StandaloneAnnotationCanvas: NSView {
     override func keyDown(with event: NSEvent) {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
+
+        if event.keyCode == 53, let onCancel { onCancel(); return }
+        if (event.keyCode == 36 || event.keyCode == 76), !event.isARepeat, draftItem == nil, let onConfirm {
+            onConfirm()
+            return
+        }
 
         if (event.keyCode == 51 || event.keyCode == 117), let sid = selectedID { // Delete / Forward delete
             if document.remove(id: sid) {

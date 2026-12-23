@@ -30,7 +30,8 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         menu.removeAllItems()
         let config = AppConfigStore.load().screenshot
 
-        let header = NSMenuItem(title: "RightClickPro v1.1 · \(config.saveMode.displayName)", action: nil, keyEquivalent: "")
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+        let header = NSMenuItem(title: "RightClickPro v\(version) · \(config.saveMode.displayName)", action: nil, keyEquivalent: "")
         header.isEnabled = false
         menu.addItem(header)
         menu.addItem(.separator())

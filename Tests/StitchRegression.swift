@@ -3,7 +3,7 @@ import Foundation
 
 // Only synthetic pixels. Compare every output row against the source, not just the height.
 enum StitchRegression {
-    enum Page { case fine, article, periodic, sidebar, blankBand }
+    enum Page { case fine, article, periodic, sidebar, rightPanel, scrollThumb, blankBand }
     static func viewport(_ page: Page, _ offset: Int, _ h: Int = 360, width w: Int = 320,
                          top: Int = 29, bottom: Int = 23, footerValue: UInt8 = 51) -> CGImage {
         var data = [UInt8](repeating: 255, count: w*h*4)
@@ -13,9 +13,13 @@ enum StitchRegression {
                 let value: UInt8
                 if y < top { value = 26 }
                 else if y >= h-bottom { value = footerValue }
+                else if page == .scrollThumb && x >= w-8 {
+                    let start = 60 + offset/4
+                    value = x < w-2 && (start..<(start+52)).contains(y) ? 117 : 248
+                }
                 else if page == .periodic { value = row % 28 < 13 ? 35 : 245 }
                 else if page == .blankBand && (195..<359).contains(row) { value = 255 }
-                else if page == .sidebar && x < w/3 { value = UInt8((y*79+x)%256) }
+                else if (page == .sidebar && x < w/3) || (page == .rightPanel && x >= w-w/3) { value = UInt8((y*79+x)%256) }
                 else if page == .article {
                     let line = row / 26
                     let ink = row%26 < 12 && x > 18 && x < 120+(line*73)%180 && (x+line*5)%11 < 7
@@ -48,7 +52,7 @@ enum StitchRegression {
             print(ok ? "PASS:" : "FAIL:", label)
             if !ok { failures += 1 }
         }
-        for (page, steps) in [(Page.fine,[3,17,101,57,2]),(.article,[31,75,51,118,9]),(.blankBand,[105,107]),(.sidebar,[85,61]),(.fine,[235,99])] {
+        for (page, steps) in [(Page.fine,[3,17,101,57,2]),(.article,[31,75,51,118,9]),(.blankBand,[105,107]),(.sidebar,[85,61]),(.rightPanel,[85,61]),(.fine,[235,99])] {
             let engine = ImageStitcher()
             engine.appendFrame(viewport(page,0))
             var offset = 0
@@ -59,11 +63,44 @@ enum StitchRegression {
             }
             let aligned = actual == steps.map { StitchStepResult.appended(deltaPixels: $0) }
             check(aligned, "\(page) shifts \(steps)" + (aligned ? "" : " got \(actual)"))
-            if page != .sidebar {
-                let expected = viewport(page,0,360+offset)
-                check(engine.composeFinalImage().map(pixels) == pixels(expected), "\(page) pixel continuity \(offset)px")
+            var expected = viewport(page,0,360+offset)
+            if page == .sidebar || page == .rightPanel {
+                let start = page == .sidebar ? 106 : 0
+                expected = expected.cropping(to: CGRect(x:start,y:0,width:214,height:360+offset))!
+                check(engine.composeFinalImage(trimSidebar: false)?.width == 320, "Full width remains available")
+                check(engine.incrementalPreviewImage()?.width == 214, "Preview excludes fixed panel")
             }
+            check(engine.composeFinalImage().map(pixels) == pixels(expected), "\(page) pixel continuity \(offset)px")
         }
+        for (top,bottom,color) in [(106,50,UInt8(51)),(29,23,72),(29,23,51),(0,0,51),(55,66,51)] {
+            let base = viewport(.article,0,top:top,bottom:bottom)
+            var failures = [Int]()
+            for d in 1...((360-top-bottom)/2) {
+                let engine = ImageStitcher()
+                engine.appendFrame(base)
+                let actual = engine.appendFrame(viewport(.article,d,top:top,bottom:bottom,footerValue:color))
+                let expected = viewport(.article,0,360+d,top:top,bottom:bottom,footerValue:color)
+                if actual != .appended(deltaPixels:d) || engine.composeFinalImage().map(pixels) != pixels(expected) {
+                    failures.append(d)
+                }
+            }
+            check(failures.isEmpty,"Article all shifts top=\(top) bottom=\(bottom) color=\(color), failed \(failures)")
+        }
+        let scroll = ImageStitcher()
+        for d in [0,80,172,234] { scroll.appendFrame(viewport(.scrollThumb,d)) }
+        let clean = viewport(.fine,0,594).cropping(to:CGRect(x:0,y:0,width:312,height:594))!
+        check(scroll.composeFinalImage().map(pixels) == pixels(clean), "Moving scrollbar removed without clipping the page")
+        check(scroll.composeFinalImage(trimSidebar:false)?.width == 320, "Scrollbar trimming can be disabled")
+        let slow = ImageStitcher()
+        for d in 0...100 { slow.appendFrame(viewport(.article,d)) }
+        check(slow.composeFinalImage().map(pixels) == pixels(viewport(.article,0,460)),
+              "100 consecutive single-pixel scrolls preserve the entire article")
+        let jump = ImageStitcher()
+        jump.appendFrame(viewport(.article,0))
+        check(jump.appendFrame(viewport(.article,405)) == .mismatch && jump.totalHeight == 360,
+              "No overlap keeps the last good image")
+        check(jump.appendFrame(viewport(.article,99)) == .appended(deltaPixels:99),
+              "Re-align after scrolling too far")
         let flatOverlap = ImageStitcher()
         flatOverlap.appendFrame(viewport(.blankBand, 0))
         let noDetail = flatOverlap.appendFrame(viewport(.blankBand, 194))
