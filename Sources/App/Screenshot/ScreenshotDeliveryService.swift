@@ -1,0 +1,423 @@
+import AppKit
+import CoreGraphics
+import Darwin
+import Foundation
+
+// MARK: - Intent & Result Models
+
+public enum ScreenshotDeliveryIntent: Equatable, Sendable {
+    /// Normal completion (double click, Return, confirm button, fullscreen instant, scrolling finish).
+    case defaultComplete
+    /// Explicit ⌘C: copy only, never write to configured save folder.
+    case explicitCopyOnly
+    /// Explicit ⌘S / save button: open NSSavePanel once, write only to chosen path, no auto-save.
+    case explicitSaveAs
+    /// Explicit ⌘P: pin only, never auto-save.
+    case pinOnly
+    /// Finder right-click "Screenshot to this folder": write only to this folder, copy follows current mode's copy bit.
+    case finderFolderOverride(URL)
+}
+
+public struct ScreenshotDeliveryOutcome: Equatable, Sendable {
+    public let savedURL: URL?
+    public let didCopy: Bool
+    public let didRecordHistory: Bool
+    public let saveErrorMessage: String?
+
+    public init(savedURL: URL?, didCopy: Bool, didRecordHistory: Bool, saveErrorMessage: String?) {
+        self.savedURL = savedURL
+        self.didCopy = didCopy
+        self.didRecordHistory = didRecordHistory
+        self.saveErrorMessage = saveErrorMessage
+    }
+}
+
+public struct ScreenshotDeliveryPlan: Equatable, Sendable {
+    public let shouldSaveToFolder: URL?
+    public let shouldCopy: Bool
+    public let shouldRecordHistory: Bool
+    public let shouldShowSavePanel: Bool
+    public let shouldPin: Bool
+}
+
+// MARK: - Unified Delivery Service
+
+public final class ScreenshotDeliveryService: @unchecked Sendable {
+    public static let shared = ScreenshotDeliveryService()
+
+    private let fileQueue = DispatchQueue(label: "com.local.RightClickPro.delivery.file")
+    private let stateLock = NSLock()
+    private var clipboardSequence: UInt64 = 0
+
+    private init() {}
+
+    /// Pure planner function — easy to unit test across all 6 save × history matrix combinations and overrides.
+    public static func makePlan(
+        intent: ScreenshotDeliveryIntent,
+        config: ScreenshotConfig
+    ) -> ScreenshotDeliveryPlan {
+        switch intent {
+        case .explicitCopyOnly:
+            return ScreenshotDeliveryPlan(
+                shouldSaveToFolder: nil,
+                shouldCopy: true,
+                shouldRecordHistory: config.keepHistory,
+                shouldShowSavePanel: false,
+                shouldPin: false
+            )
+
+        case .explicitSaveAs:
+            return ScreenshotDeliveryPlan(
+                shouldSaveToFolder: nil,
+                shouldCopy: false,
+                shouldRecordHistory: config.keepHistory,
+                shouldShowSavePanel: true,
+                shouldPin: false
+            )
+
+        case .pinOnly:
+            return ScreenshotDeliveryPlan(
+                shouldSaveToFolder: nil,
+                shouldCopy: false,
+                shouldRecordHistory: config.keepHistory,
+                shouldShowSavePanel: false,
+                shouldPin: true
+            )
+
+        case .finderFolderOverride(let folderURL):
+            return ScreenshotDeliveryPlan(
+                shouldSaveToFolder: folderURL,
+                shouldCopy: config.saveMode.shouldCopyToClipboard,
+                shouldRecordHistory: config.keepHistory,
+                shouldShowSavePanel: false,
+                shouldPin: false
+            )
+
+        case .defaultComplete:
+            let folder: URL? = config.saveMode.shouldAutoSaveToFolder
+                ? URL(fileURLWithPath: AppConfigStore.expandTilde(config.saveDirectory), isDirectory: true)
+                : nil
+            return ScreenshotDeliveryPlan(
+                shouldSaveToFolder: folder,
+                shouldCopy: config.saveMode.shouldCopyToClipboard,
+                shouldRecordHistory: config.keepHistory,
+                shouldShowSavePanel: false,
+                shouldPin: false
+            )
+        }
+    }
+
+    /// Atomically reserves a unique file path using O_CREAT | O_EXCL so concurrent saves can never overwrite.
+    public static func reserveUniqueFileURL(
+        in directory: URL,
+        baseName: String,
+        format: ScreenshotFormat
+    ) throws -> URL {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let ext = format.rawValue
+
+        for index in 1...9999 {
+            let candidateName = (index == 1) ? "\(baseName).\(ext)" : "\(baseName)_\(index).\(ext)"
+            let candidateURL = directory.appendingPathComponent(candidateName)
+            let fd = open(candidateURL.path, O_CREAT | O_EXCL | O_WRONLY, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH)
+            if fd >= 0 {
+                close(fd)
+                return candidateURL
+            }
+            if errno == EEXIST {
+                continue
+            }
+            let reason = String(cString: strerror(errno))
+            throw NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(errno),
+                userInfo: [NSLocalizedDescriptionKey: "无法创建文件：\(reason)"]
+            )
+        }
+        throw NSError(domain: "ScreenshotDelivery", code: 2, userInfo: [NSLocalizedDescriptionKey: "重名文件数量超过上限"])
+    }
+
+    /// Writes `cgImage` to a unique file inside `directory` without risking overwrite, verifying encoding matches extension.
+    public static func writeAtomically(
+        image: CGImage,
+        toDirectory directory: URL,
+        filenameFormat: ScreenshotFilenameFormat,
+        format: ScreenshotFormat,
+        date: Date = Date()
+    ) throws -> URL {
+        let baseName = filenameFormat.makeBaseName(date: date)
+        let reservedURL = try reserveUniqueFileURL(in: directory, baseName: baseName, format: format)
+        do {
+            try ScreenCaptureEngine.writeImage(image, to: reservedURL, format: format)
+            return reservedURL
+        } catch {
+            try? FileManager.default.removeItem(at: reservedURL)
+            throw error
+        }
+    }
+
+    /// Synchronous test-friendly delivery executor (does not present UI alerts).
+    public func deliverHeadless(
+        image: CGImage,
+        intent: ScreenshotDeliveryIntent,
+        config: ScreenshotConfig,
+        historyStore: ScreenshotHistoryStore,
+        clipboardWriter: (CGImage) -> Void,
+        alreadyCopied: Bool = false
+    ) -> ScreenshotDeliveryOutcome {
+        let plan = Self.makePlan(intent: intent, config: config)
+        var didCopy = alreadyCopied
+        var savedURL: URL?
+        var errorMessage: String?
+
+        if plan.shouldCopy && !didCopy {
+            clipboardWriter(image)
+            didCopy = true
+        }
+
+        if let folder = plan.shouldSaveToFolder {
+            do {
+                savedURL = try Self.writeAtomically(
+                    image: image,
+                    toDirectory: folder,
+                    filenameFormat: config.filenameFormat,
+                    format: config.defaultFormat
+                )
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+
+        let didHistory: Bool
+        if plan.shouldRecordHistory && errorMessage == nil {
+            didHistory = historyStore.record(image: image, config: config, async: false)
+        } else if plan.shouldRecordHistory && didCopy && !plan.shouldShowSavePanel {
+            didHistory = historyStore.record(image: image, config: config, async: false)
+        } else {
+            didHistory = false
+        }
+
+        return ScreenshotDeliveryOutcome(
+            savedURL: savedURL,
+            didCopy: didCopy,
+            didRecordHistory: didHistory,
+            saveErrorMessage: errorMessage
+        )
+    }
+
+    /// Full production UI delivery entrypoint used by region, fullscreen, delayed, and scrolling captures.
+    public func deliver(
+        image: CGImage,
+        intent: ScreenshotDeliveryIntent,
+        near rect: CGRect? = nil,
+        alreadyCopied: Bool = false,
+        historyAlreadyRecorded: Bool = false
+    ) {
+        let config = AppConfigStore.load().screenshot
+        let plan = Self.makePlan(intent: intent, config: config)
+
+        if plan.shouldPin {
+            if config.playSound { ScreenCaptureEngine.playCaptureSound() }
+            if plan.shouldRecordHistory && !historyAlreadyRecorded {
+                ScreenshotHistoryStore.shared.record(image: image, config: config, async: true)
+            }
+            PinWindowManager.shared.pin(cgImage: image, near: rect)
+            return
+        }
+
+        if plan.shouldShowSavePanel {
+            DispatchQueue.main.async {
+                self.presentSavePanel(
+                    image: image,
+                    config: config,
+                    recordHistory: plan.shouldRecordHistory && !historyAlreadyRecorded
+                )
+            }
+            return
+        }
+
+        var didCopy = alreadyCopied
+        var didRecordHistory = historyAlreadyRecorded
+
+        if plan.shouldCopy && !didCopy {
+            copyWithSequenceGuard(image)
+            didCopy = true
+        }
+
+        guard let folder = plan.shouldSaveToFolder else {
+            // Pure copyOnly mode: NEVER touch save folder, cache, or temp files.
+            if config.playSound { ScreenCaptureEngine.playCaptureSound() }
+            if plan.shouldRecordHistory && !didRecordHistory {
+                ScreenshotHistoryStore.shared.record(image: image, config: config, async: true)
+                didRecordHistory = true
+            }
+            if config.showCompletionToast && didCopy {
+                ToastHUD.show("已复制到剪贴板")
+            }
+            return
+        }
+
+        // Save in background thread so UI stays responsive.
+        fileQueue.async { [weak self] in
+            guard let self = self else { return }
+            do {
+                let savedURL = try Self.writeAtomically(
+                    image: image,
+                    toDirectory: folder,
+                    filenameFormat: config.filenameFormat,
+                    format: config.defaultFormat
+                )
+                if plan.shouldRecordHistory && !didRecordHistory {
+                    ScreenshotHistoryStore.shared.record(image: image, config: config, async: true)
+                    didRecordHistory = true
+                }
+                DispatchQueue.main.async {
+                    if config.playSound { ScreenCaptureEngine.playCaptureSound() }
+                    if config.revealInFinderAfterSave {
+                        NSWorkspace.shared.activateFileViewerSelecting([savedURL])
+                    }
+                    if config.showCompletionToast {
+                        if didCopy {
+                            ToastHUD.show("已保存并复制：\(savedURL.lastPathComponent)")
+                        } else {
+                            ToastHUD.show("已保存：\(savedURL.lastPathComponent)")
+                        }
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.presentSaveFailureRecovery(
+                        image: image,
+                        failedFolder: folder,
+                        errorMessage: error.localizedDescription,
+                        intent: intent,
+                        alreadyCopied: didCopy,
+                        historyAlreadyRecorded: didRecordHistory
+                    )
+                }
+            }
+        }
+    }
+
+    private func copyWithSequenceGuard(_ image: CGImage) {
+        stateLock.lock()
+        clipboardSequence += 1
+        let mySeq = clipboardSequence
+        stateLock.unlock()
+
+        let apply = { [weak self] in
+            guard let self = self else { return }
+            self.stateLock.lock()
+            let current = self.clipboardSequence
+            self.stateLock.unlock()
+            guard mySeq == current else { return }
+            ScreenCaptureEngine.copyImageToPasteboard(image)
+        }
+        if Thread.isMainThread {
+            apply()
+        } else {
+            DispatchQueue.main.sync(execute: apply)
+        }
+    }
+
+    private func presentSavePanel(image: CGImage, config: ScreenshotConfig, recordHistory: Bool) {
+        let panel = NSSavePanel()
+        let defaultDir = URL(fileURLWithPath: AppConfigStore.expandTilde(config.saveDirectory))
+        if FileManager.default.fileExists(atPath: defaultDir.path) {
+            panel.directoryURL = defaultDir
+        }
+        let baseName = config.filenameFormat.makeBaseName()
+        panel.nameFieldStringValue = "\(baseName).\(config.defaultFormat.rawValue)"
+        panel.canCreateDirectories = true
+        NSApp.activate(ignoringOtherApps: true)
+
+        guard panel.runModal() == .OK, let rawURL = panel.url else {
+            // Cancelled: zero file written, zero history added, clipboard untouched.
+            return
+        }
+
+        let ext = rawURL.pathExtension.lowercased()
+        let format: ScreenshotFormat = (ext == "jpg" || ext == "jpeg") ? .jpg : .png
+        let finalURL: URL
+        if ext == "jpg" || ext == "jpeg" || ext == "png" {
+            finalURL = rawURL
+        } else {
+            finalURL = rawURL.deletingPathExtension().appendingPathExtension(format.rawValue)
+        }
+
+        fileQueue.async {
+            do {
+                try ScreenCaptureEngine.writeImage(image, to: finalURL, format: format)
+                if recordHistory {
+                    ScreenshotHistoryStore.shared.record(image: image, config: config, async: true)
+                }
+                DispatchQueue.main.async {
+                    if config.playSound { ScreenCaptureEngine.playCaptureSound() }
+                    if config.revealInFinderAfterSave {
+                        NSWorkspace.shared.activateFileViewerSelecting([finalURL])
+                    }
+                    if config.showCompletionToast {
+                        ToastHUD.show("已保存：\(finalURL.lastPathComponent)")
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    ToastHUD.show("保存失败：\(error.localizedDescription)", duration: 3.0)
+                }
+            }
+        }
+    }
+
+    private func presentSaveFailureRecovery(
+        image: CGImage,
+        failedFolder: URL,
+        errorMessage: String,
+        intent: ScreenshotDeliveryIntent,
+        alreadyCopied: Bool,
+        historyAlreadyRecorded: Bool
+    ) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "截图保存失败"
+        let copyStatus = alreadyCopied ? "\n（截图已成功复制到剪贴板，重试不会重复覆盖。）" : "\n（当前剪贴板未被修改。）"
+        alert.informativeText = "目标目录：\(failedFolder.path)\n原因：\(errorMessage)\(copyStatus)"
+        alert.addButton(withTitle: "重新选择目录")
+        alert.addButton(withTitle: "重试")
+        if !alreadyCopied {
+            alert.addButton(withTitle: "复制到剪贴板")
+        }
+        alert.addButton(withTitle: "关闭")
+
+        NSApp.activate(ignoringOtherApps: true)
+        let response = alert.runModal()
+        switch response {
+        case .alertFirstButtonReturn:
+            let openPanel = NSOpenPanel()
+            openPanel.canChooseFiles = false
+            openPanel.canChooseDirectories = true
+            openPanel.canCreateDirectories = true
+            if openPanel.runModal() == .OK, let newDir = openPanel.url {
+                deliver(
+                    image: image,
+                    intent: .finderFolderOverride(newDir),
+                    alreadyCopied: alreadyCopied,
+                    historyAlreadyRecorded: historyAlreadyRecorded
+                )
+            }
+        case .alertSecondButtonReturn:
+            deliver(
+                image: image,
+                intent: intent,
+                alreadyCopied: alreadyCopied,
+                historyAlreadyRecorded: historyAlreadyRecorded
+            )
+        case .alertThirdButtonReturn:
+            if !alreadyCopied {
+                copyWithSequenceGuard(image)
+                ToastHUD.show("已复制到剪贴板")
+            }
+        default:
+            break
+        }
+    }
+}

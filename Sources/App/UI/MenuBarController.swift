@@ -1,20 +1,25 @@
 import AppKit
 
 public final class MenuBarController: NSObject, NSMenuDelegate {
-    private var statusItem: NSStatusItem!
+    private var statusItem: NSStatusItem?
     private let menu = NSMenu()
 
     public func setup() {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        if let button = statusItem.button {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = item.button {
             let img = NSImage(systemSymbolName: "camera.viewfinder", accessibilityDescription: "RightClickPro")
             img?.isTemplate = true
             button.image = img
-            button.toolTip = "RightClickPro — 截屏与超级右键"
+            button.toolTip = "RightClickPro — 截屏、录屏与超级右键"
         }
         menu.delegate = self
-        statusItem.menu = menu
+        item.menu = menu
+        statusItem = item
         rebuildMenu()
+    }
+
+    public func setVisible(_ visible: Bool) {
+        statusItem?.isVisible = visible
     }
 
     public func menuNeedsUpdate(_ menu: NSMenu) {
@@ -25,7 +30,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         menu.removeAllItems()
         let config = AppConfigStore.load().screenshot
 
-        let header = NSMenuItem(title: "RightClickPro · 截屏与右键", action: nil, keyEquivalent: "")
+        let header = NSMenuItem(title: "RightClickPro v1.1 · \(config.saveMode.displayName)", action: nil, keyEquivalent: "")
         header.isEnabled = false
         menu.addItem(header)
         menu.addItem(.separator())
@@ -36,11 +41,10 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         menu.addItem(makeItem("滚动长截图  (\(config.scrollingCaptureHotkey.displayString))", symbol: "arrow.up.and.down.text.horizontal") {
             ScrollingCaptureController.shared.startScrollingCapture()
         })
-        menu.addItem(makeItem("区域 OCR 识别  (\(config.ocrCaptureHotkey.displayString))", symbol: "text.viewfinder") {
+        menu.addItem(makeItem("区域 OCR / 二维码  (\(config.ocrCaptureHotkey.displayString))", symbol: "text.viewfinder") {
             ScreenshotOverlayController.shared.startCapture(mode: .ocrOnly)
         })
 
-        // Screen recording submenu
         let recSub = NSMenu(title: "屏幕录制")
         recSub.addItem(makeItem("区域录屏 MP4  (\(config.screenRecordHotkey.displayString))", symbol: "video") {
             ScreenRecorderController.shared.toggleOrStartSelection(format: .mp4)
@@ -56,7 +60,6 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         recItem.submenu = recSub
         menu.addItem(recItem)
 
-        // Delayed capture submenu
         let delaySub = NSMenu(title: "延时截屏")
         delaySub.addItem(makeItem("3 秒后截屏") {
             ScreenshotOverlayController.shared.startCapture(mode: .interactive, delaySeconds: 3)
@@ -74,24 +77,46 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
 
         menu.addItem(.separator())
 
-        menu.addItem(makeItem("剪贴板贴图  (\(config.pinClipboardHotkey.displayString))", symbol: "pin.fill") {
+        // Pin controls submenu
+        let pinSub = NSMenu(title: "贴图管理")
+        pinSub.addItem(makeItem("剪贴板贴图  (\(config.pinClipboardHotkey.displayString))", symbol: "pin.fill") {
             _ = PinWindowManager.shared.pinFromPasteboard()
         })
-        menu.addItem(makeItem("标注剪贴板图片", symbol: "pencil.and.outline") {
+        pinSub.addItem(makeItem("标注剪贴板图片", symbol: "pencil.and.outline") {
             ImageAnnotatorWindowController.presentFromPasteboard()
         })
+        if PinWindowManager.shared.count > 0 {
+            pinSub.addItem(.separator())
+            let toggleTitle = PinWindowManager.shared.areAllHidden ? "恢复显示全部贴图" : "临时隐藏全部贴图"
+            pinSub.addItem(makeItem(toggleTitle, symbol: PinWindowManager.shared.areAllHidden ? "eye" : "eye.slash") {
+                PinWindowManager.shared.toggleHideAll()
+            })
+            if PinWindowManager.shared.hasClickThroughPins {
+                pinSub.addItem(makeItem("关闭全部贴图鼠标穿透", symbol: "cursorarrow.click") {
+                    PinWindowManager.shared.disableClickThroughOnAll()
+                })
+            }
+            pinSub.addItem(makeItem("关闭全部贴图", symbol: "xmark.circle") {
+                PinWindowManager.shared.closeAll()
+            })
+        }
+        let pinMenuItem = makeItem("贴图管理（\(PinWindowManager.shared.count)）", symbol: "pin") {}
+        pinMenuItem.submenu = pinSub
+        menu.addItem(pinMenuItem)
+
         menu.addItem(makeItem("快捷右键面板  (\(config.quickMenuHotkey.displayString))", symbol: "cursorarrow.click.2") {
             QuickMenuPanelController.shared.toggleQuickMenu()
         })
 
         menu.addItem(.separator())
 
-        // Recent screenshot history
+        // Screenshot history
         ScreenshotHistoryStore.shared.load()
         let historyItems = ScreenshotHistoryStore.shared.items.prefix(8)
-        let historySub = NSMenu(title: "最近截屏")
+        let historyTitle = config.keepHistory ? "最近截屏" : "最近截屏（已暂停记录）"
+        let historySub = NSMenu(title: historyTitle)
         if historyItems.isEmpty {
-            let empty = NSMenuItem(title: "暂无记录", action: nil, keyEquivalent: "")
+            let empty = NSMenuItem(title: config.keepHistory ? "暂无记录" : "已关闭历史记录", action: nil, keyEquivalent: "")
             empty.isEnabled = false
             historySub.addItem(empty)
         } else {
@@ -111,9 +136,9 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
                 entrySub.addItem(makeItem("打开标注") {
                     ImageAnnotatorWindowController.present(fileURL: URL(fileURLWithPath: entry.filePath))
                 })
-                entrySub.addItem(makeItem("OCR 识别文字") {
+                entrySub.addItem(makeItem("OCR 识别") {
                     if let cg = ScreenshotHistoryStore.shared.loadCGImage(for: entry) {
-                        OCRResultWindowController.present(cgImage: cg)
+                        OCRResultWindowController.handleOCRRequest(cgImage: cg)
                     }
                 })
                 entrySub.addItem(makeItem("在访达中显示") {
@@ -124,17 +149,25 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
                 historySub.addItem(row)
             }
             historySub.addItem(.separator())
-            historySub.addItem(makeItem("清空历史记录") {
-                ScreenshotHistoryStore.shared.clearAll()
-                ToastHUD.show("已清空截图历史")
+            historySub.addItem(makeItem("清空历史记录…") {
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "确认清空全部截图历史？"
+                alert.informativeText = "仅删除 RightClickPro 历史目录中的副本，不会影响你另存的原文件。"
+                alert.addButton(withTitle: "取消")
+                alert.addButton(withTitle: "清空历史")
+                NSApp.activate(ignoringOtherApps: true)
+                if alert.runModal() == .alertSecondButtonReturn {
+                    ScreenshotHistoryStore.shared.clearAll()
+                    ToastHUD.show("已清空截图历史")
+                }
             })
         }
-        let historyMenuItem = makeItem("最近截屏", symbol: "clock.arrow.circlepath") {}
+        let historyMenuItem = makeItem(historyTitle, symbol: "clock.arrow.circlepath") {}
         historyMenuItem.submenu = historySub
         menu.addItem(historyMenuItem)
 
         menu.addItem(.separator())
-
         menu.addItem(makeItem("偏好设置…", symbol: "gearshape", key: ",") {
             PreferencesWindowController.shared.show()
         })

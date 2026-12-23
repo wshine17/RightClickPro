@@ -6,11 +6,15 @@ public final class ScrollingCaptureController: @unchecked Sendable {
     public static let shared = ScrollingCaptureController()
 
     private let stitcher = ImageStitcher(maxTotalHeight: 24_000)
+    private let stitchQueue = DispatchQueue(label: "com.local.RightClickPro.scrolling.stitch")
+    private var sessionID: UInt64 = 0
     private var isActive = false
     private var isAutoScrolling = false
     private var isSampling = false
 
-    private var activeDisplayID: CGDirectDisplayID = 0
+    private var cachedFilter: SCContentFilter?
+    private var cachedStreamConfig: SCStreamConfiguration?
+
     private var activeDisplayFrame: CGRect = .zero
     private var activeLocalRect: CGRect = .zero
     private var activeQuartzRect: CGRect = .zero
@@ -32,20 +36,23 @@ public final class ScrollingCaptureController: @unchecked Sendable {
         }
         self.saveDirectory = saveDirectory
         ScreenshotOverlayController.shared.startRegionSelection(
-            hint: "框选需要滚动长截图的区域（推荐避开侧边栏）· Esc 取消"
+            hint: "框选需要滚动长截图的区域（推荐避开侧边栏）· F 全屏 · Esc 取消"
         ) { [weak self] display, localRect in
             self?.beginCapture(display: display, localRect: localRect)
         }
     }
 
     private func beginCapture(display: CapturedDisplay, localRect: CGRect) {
-        stitcher.reset()
+        sessionID &+= 1
+        let mySession = sessionID
+        stitchQueue.sync { self.stitcher.reset() }
         isActive = true
         isAutoScrolling = false
         isSampling = false
         unchangedTicks = 0
+        cachedFilter = nil
+        cachedStreamConfig = nil
 
-        activeDisplayID = display.displayID
         activeDisplayFrame = display.screenFrame
         activeLocalRect = localRect
         activeQuartzRect = CoordinateMath.appKitLocalToTopLeft(localRect, viewHeight: display.screenFrame.height)
@@ -65,6 +72,7 @@ public final class ScrollingCaptureController: @unchecked Sendable {
         let panel = ScrollControlPanelWindow(
             near: globalRect,
             onToggleAutoScroll: { [weak self] in self?.toggleAutoScroll() },
+            onUndo: { [weak self] in self?.undoLastStitch() },
             onReset: { [weak self] in self?.resetCapture() },
             onFinish: { [weak self] in self?.finishCapture() },
             onCancel: { [weak self] in self?.cancelCapture() }
@@ -72,24 +80,11 @@ public final class ScrollingCaptureController: @unchecked Sendable {
         panel.orderFrontRegardless()
         panelWindow = panel
 
-        // Capture initial frame immediately, then poll smoothly
-        sampleFrame()
-        captureTimer = Timer.scheduledTimer(withTimeInterval: 0.22, repeats: true) { [weak self] _ in
-            self?.sampleFrame()
-        }
-    }
-
-    private func sampleFrame() {
-        guard isActive, !isSampling else { return }
-        isSampling = true
-
         Task {
-            defer {
-                DispatchQueue.main.async { self.isSampling = false }
-            }
             do {
                 let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-                guard let scDisplay = content.displays.first(where: { $0.displayID == self.activeDisplayID }) ?? content.displays.first else {
+                guard self.isActive && self.sessionID == mySession else { return }
+                guard let scDisplay = content.displays.first(where: { $0.displayID == display.displayID }) ?? content.displays.first else {
                     return
                 }
                 let ownPID = ProcessInfo.processInfo.processIdentifier
@@ -104,35 +99,109 @@ public final class ScrollingCaptureController: @unchecked Sendable {
                 cfg.captureResolution = .best
                 cfg.colorSpaceName = CGColorSpace.sRGB
 
-                let img = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
-                let result = self.stitcher.appendFrame(img)
-
                 await MainActor.run {
-                    switch result {
-                    case .firstFrame, .appended:
-                        self.unchangedTicks = 0
-                        let preview = self.stitcher.composeFinalImage()
-                        self.panelWindow?.updateStatus(
-                            width: self.stitcher.width,
-                            height: self.stitcher.totalHeight,
-                            frames: self.stitcher.frameCount,
-                            preview: preview
-                        )
-                    case .noMovement:
-                        self.unchangedTicks += 1
-                        if self.isAutoScrolling && self.unchangedTicks >= 10 {
-                            self.stopAutoScroll()
-                            ToastHUD.show("已滚动到底部，点击「完成」即可保存")
-                        }
-                    case .maxHeightReached:
-                        self.stopAutoScroll()
-                        ToastHUD.show("已达到最大拼接高度 24000px")
-                    case .mismatch:
-                        break
+                    guard self.isActive && self.sessionID == mySession else { return }
+                    self.cachedFilter = filter
+                    self.cachedStreamConfig = cfg
+                    self.sampleFrame(sessionID: mySession)
+                    self.captureTimer = Timer.scheduledTimer(withTimeInterval: 0.22, repeats: true) { [weak self] _ in
+                        self?.sampleFrame(sessionID: mySession)
                     }
                 }
             } catch {
-                // Keep polling silently unless user cancels
+                await MainActor.run {
+                    guard self.isActive && self.sessionID == mySession else { return }
+                    self.cancelCapture()
+                    ToastHUD.show("长截图初始化失败：\(error.localizedDescription)", duration: 2.5)
+                }
+            }
+        }
+    }
+
+    private func sampleFrame(sessionID mySession: UInt64) {
+        guard isActive, sessionID == mySession, !isSampling,
+              let filter = cachedFilter, let cfg = cachedStreamConfig
+        else { return }
+        isSampling = true
+
+        Task {
+            defer {
+                DispatchQueue.main.async {
+                    if self.sessionID == mySession {
+                        self.isSampling = false
+                    }
+                }
+            }
+            do {
+                let img = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+                guard self.isActive && self.sessionID == mySession else { return }
+
+                self.stitchQueue.async {
+                    guard self.isActive && self.sessionID == mySession else { return }
+                    let result = self.stitcher.appendFrame(img)
+                    let preview: CGImage?
+                    switch result {
+                    case .firstFrame, .appended:
+                        preview = self.stitcher.incrementalPreviewImage(maxWidth: 220)
+                    default:
+                        preview = nil
+                    }
+                    let w = self.stitcher.width
+                    let h = self.stitcher.totalHeight
+                    let frames = self.stitcher.frameCount
+                    let canUndo = self.stitcher.canUndoLastAppend
+
+                    DispatchQueue.main.async {
+                        guard self.isActive && self.sessionID == mySession else { return }
+                        switch result {
+                        case .firstFrame, .appended:
+                            self.unchangedTicks = 0
+                            self.panelWindow?.updateStatus(
+                                width: w,
+                                height: h,
+                                frames: frames,
+                                preview: preview,
+                                hint: "继续缓慢向下滚动",
+                                canUndo: canUndo
+                            )
+                        case .noMovement:
+                            self.unchangedTicks += 1
+                            if self.isAutoScrolling && self.unchangedTicks >= 10 {
+                                self.stopAutoScroll()
+                                self.stopSamplingTimer()
+                                self.panelWindow?.updateHint("已到底部，点击「完成」保存")
+                                ToastHUD.show("已滚动到底部，点击「完成」确认")
+                            }
+                        case .blankOrLowTexture:
+                            self.panelWindow?.updateHint("当前区域空白/内容过少")
+                        case .mismatch:
+                            self.panelWindow?.updateHint("滚动过快或未对齐，请放慢速度")
+                        case .maxHeightReached:
+                            self.stopAutoScroll()
+                            self.stopSamplingTimer()
+                            self.panelWindow?.updateHint("已达最大高度 24000px，请点完成")
+                            ToastHUD.show("已达到最大拼接高度 24000px")
+                        }
+                    }
+                }
+            } catch {
+                // Keep session alive silently during transient frame capture errors
+            }
+        }
+    }
+
+    private func undoLastStitch() {
+        let mySession = sessionID
+        stitchQueue.async {
+            guard self.stitcher.undoLastAppend() else { return }
+            let preview = self.stitcher.incrementalPreviewImage(maxWidth: 220)
+            let w = self.stitcher.width
+            let h = self.stitcher.totalHeight
+            let frames = self.stitcher.frameCount
+            let canUndo = self.stitcher.canUndoLastAppend
+            DispatchQueue.main.async {
+                guard self.sessionID == mySession else { return }
+                self.panelWindow?.updateStatus(width: w, height: h, frames: frames, preview: preview, hint: "已撤销上一步拼接", canUndo: canUndo)
             }
         }
     }
@@ -142,7 +211,6 @@ public final class ScrollingCaptureController: @unchecked Sendable {
             stopAutoScroll()
             return
         }
-        // Sending CGEvent scroll requires Accessibility permission on macOS
         if !AXIsProcessTrusted() {
             let options = [kAXTrustedCheckOptionPrompt.takeRetainedValue() as String: true] as CFDictionary
             _ = AXIsProcessTrustedWithOptions(options)
@@ -157,8 +225,9 @@ public final class ScrollingCaptureController: @unchecked Sendable {
             x: activeDisplayFrame.minX + activeLocalRect.midX,
             y: ScreenCaptureEngine.primaryScreenHeight() - (activeDisplayFrame.minY + activeLocalRect.midY)
         )
+        let mySession = sessionID
         autoScrollTimer = Timer.scheduledTimer(withTimeInterval: 0.28, repeats: true) { [weak self] _ in
-            guard let self = self, self.isActive, self.isAutoScrolling else { return }
+            guard let self = self, self.isActive, self.sessionID == mySession, self.isAutoScrolling else { return }
             let moveEvent = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: globalCenterQuartz, mouseButton: .left)
             moveEvent?.post(tap: .cghidEventTap)
             if let scroll = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: -140, wheel2: 0, wheel3: 0) {
@@ -175,54 +244,69 @@ public final class ScrollingCaptureController: @unchecked Sendable {
         panelWindow?.setAutoScrollState(false)
     }
 
+    private func stopSamplingTimer() {
+        captureTimer?.invalidate()
+        captureTimer = nil
+    }
+
     private func resetCapture() {
-        stitcher.reset()
+        let mySession = sessionID
         unchangedTicks = 0
-        sampleFrame()
-        ToastHUD.show("已重置长截图")
+        stitchQueue.async {
+            self.stitcher.reset()
+            DispatchQueue.main.async {
+                guard self.isActive && self.sessionID == mySession else { return }
+                self.stopSamplingTimer()
+                self.sampleFrame(sessionID: mySession)
+                self.captureTimer = Timer.scheduledTimer(withTimeInterval: 0.22, repeats: true) { [weak self] _ in
+                    self?.sampleFrame(sessionID: mySession)
+                }
+                ToastHUD.show("已重置长截图")
+            }
+        }
     }
 
     private func finishCapture() {
+        // Bump sessionID immediately so any in-flight frame capture is discarded.
+        sessionID &+= 1
+        let targetDir = saveDirectory
+        saveDirectory = nil
         stopTimersAndChrome()
-        guard let finalImage = stitcher.composeFinalImage() else {
-            isActive = false
-            ToastHUD.show("未捕获到有效长图")
-            return
-        }
         isActive = false
+        cachedFilter = nil
+        cachedStreamConfig = nil
 
-        let config = AppConfigStore.load().screenshot
-        ScreenCaptureEngine.playCaptureSound()
-        ScreenshotHistoryStore.shared.record(image: finalImage)
-        ScreenCaptureEngine.copyImageToPasteboard(finalImage)
-
-        if let dir = saveDirectory {
-            let fileURL = ScreenCaptureEngine.uniqueScreenshotURL(in: dir, format: config.defaultFormat)
-            do {
-                try ScreenCaptureEngine.writeImage(finalImage, to: fileURL, format: config.defaultFormat)
-                ToastHUD.show("长图已保存至 \(dir.lastPathComponent)/\(fileURL.lastPathComponent)")
-                ImageAnnotatorWindowController.present(cgImage: finalImage, sourceURL: fileURL)
-                return
-            } catch {
-                ToastHUD.show("保存失败：\(error.localizedDescription)")
+        stitchQueue.async {
+            let finalImage = self.stitcher.composeFinalImage()
+            self.stitcher.reset()
+            DispatchQueue.main.async {
+                guard let img = finalImage else {
+                    ToastHUD.show("未捕获到有效长图")
+                    return
+                }
+                // Deliver strictly ONCE following the unified save/copy/history rules.
+                let intent: ScreenshotDeliveryIntent = targetDir.map { .finderFolderOverride($0) } ?? .defaultComplete
+                ScreenshotDeliveryService.shared.deliver(image: img, intent: intent)
+                // Opening annotator window itself does NOT save or copy again.
+                ImageAnnotatorWindowController.present(cgImage: img, sourceURL: nil)
             }
         }
-
-        ToastHUD.show("长图已复制（\(finalImage.width)×\(finalImage.height) px）")
-        ImageAnnotatorWindowController.present(cgImage: finalImage, sourceURL: nil)
     }
 
     private func cancelCapture() {
+        sessionID &+= 1
+        saveDirectory = nil
         stopTimersAndChrome()
-        stitcher.reset()
         isActive = false
+        cachedFilter = nil
+        cachedStreamConfig = nil
+        stitchQueue.async { self.stitcher.reset() }
         ToastHUD.show("已取消滚动长截图")
     }
 
     private func stopTimersAndChrome() {
         stopAutoScroll()
-        captureTimer?.invalidate()
-        captureTimer = nil
+        stopSamplingTimer()
         borderWindow?.orderOut(nil)
         borderWindow?.close()
         borderWindow = nil
@@ -249,18 +333,21 @@ private final class ScrollRegionBorderWindow: NSWindow {
 
 private final class ScrollControlPanelWindow: NSPanel {
     private let statsLabel = NSTextField(labelWithString: "准备中…")
+    private let hintLabel = NSTextField(labelWithString: "请缓慢向下滚动页面")
     private let previewView = NSImageView()
     private let autoScrollButton: NSButton
+    private let undoButton: NSButton
 
     init(
         near targetRect: CGRect,
         onToggleAutoScroll: @escaping () -> Void,
+        onUndo: @escaping () -> Void,
         onReset: @escaping () -> Void,
         onFinish: @escaping () -> Void,
         onCancel: @escaping () -> Void
     ) {
-        let width: CGFloat = 210
-        let height: CGFloat = 340
+        let width: CGFloat = 220
+        let height: CGFloat = 372
         let shadowPad: CGFloat = 18
         let screenFrame = NSScreen.screens.first(where: { $0.frame.intersects(targetRect) })?.visibleFrame
             ?? NSScreen.main?.visibleFrame
@@ -274,6 +361,7 @@ private final class ScrollControlPanelWindow: NSPanel {
         y = max(screenFrame.minY + 6, min(screenFrame.maxY - height - shadowPad * 2 - 6, y))
 
         self.autoScrollButton = ClosureButton(action: onToggleAutoScroll)
+        self.undoButton = ClosureButton(action: onUndo)
         super.init(
             contentRect: NSRect(x: x, y: y, width: width + shadowPad * 2, height: height + shadowPad * 2),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -295,9 +383,9 @@ private final class ScrollControlPanelWindow: NSPanel {
         statsLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         statsLabel.textColor = .white.withAlphaComponent(0.75)
 
-        let hintLabel = NSTextField(labelWithString: "请缓慢向下滚动页面")
         hintLabel.font = .systemFont(ofSize: 10.5)
-        hintLabel.textColor = .white.withAlphaComponent(0.55)
+        hintLabel.textColor = .white.withAlphaComponent(0.65)
+        hintLabel.lineBreakMode = .byTruncatingTail
 
         previewView.imageScaling = .scaleProportionallyUpOrDown
         previewView.wantsLayer = true
@@ -315,10 +403,21 @@ private final class ScrollControlPanelWindow: NSPanel {
         autoScrollButton.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([autoScrollButton.heightAnchor.constraint(equalToConstant: 26)])
 
+        undoButton.isBordered = false
+        undoButton.title = "撤销上步"
+        undoButton.font = .systemFont(ofSize: 11)
+        undoButton.contentTintColor = .white.withAlphaComponent(0.85)
+        undoButton.wantsLayer = true
+        undoButton.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.12).cgColor
+        undoButton.layer?.cornerRadius = 6
+        undoButton.isEnabled = false
+        undoButton.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([undoButton.heightAnchor.constraint(equalToConstant: 26)])
+
         let resetBtn = ClosureButton(action: onReset)
         resetBtn.isBordered = false
-        resetBtn.title = "重置"
-        resetBtn.font = .systemFont(ofSize: 11.5)
+        resetBtn.title = "重来"
+        resetBtn.font = .systemFont(ofSize: 11)
         resetBtn.contentTintColor = .white.withAlphaComponent(0.85)
         resetBtn.wantsLayer = true
         resetBtn.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.12).cgColor
@@ -326,10 +425,10 @@ private final class ScrollControlPanelWindow: NSPanel {
         resetBtn.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([resetBtn.heightAnchor.constraint(equalToConstant: 26)])
 
-        let topBtnRow = NSStackView(views: [autoScrollButton, resetBtn])
-        topBtnRow.orientation = .horizontal
-        topBtnRow.distribution = .fillEqually
-        topBtnRow.spacing = 6
+        let auxRow = NSStackView(views: [undoButton, resetBtn])
+        auxRow.orientation = .horizontal
+        auxRow.distribution = .fillEqually
+        auxRow.spacing = 6
 
         let finishBtn = ClosureButton(action: onFinish)
         finishBtn.isBordered = false
@@ -358,10 +457,10 @@ private final class ScrollControlPanelWindow: NSPanel {
         bottomBtnRow.distribution = .fillEqually
         bottomBtnRow.spacing = 6
 
-        let root = NSStackView(views: [titleLabel, statsLabel, hintLabel, previewView, topBtnRow, bottomBtnRow])
+        let root = NSStackView(views: [titleLabel, statsLabel, hintLabel, previewView, autoScrollButton, auxRow, bottomBtnRow])
         root.orientation = .vertical
         root.alignment = .leading
-        root.spacing = 7
+        root.spacing = 6
         root.edgeInsets = NSEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
 
         let (container, _) = HUDAppearance.configureShadowedGlassContainer(
@@ -372,19 +471,27 @@ private final class ScrollControlPanelWindow: NSPanel {
         )
         NSLayoutConstraint.activate([
             previewView.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -24),
-            previewView.heightAnchor.constraint(greaterThanOrEqualToConstant: 165),
-            topBtnRow.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -24),
+            previewView.heightAnchor.constraint(greaterThanOrEqualToConstant: 160),
+            autoScrollButton.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -24),
+            auxRow.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -24),
             bottomBtnRow.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -24),
         ])
 
         contentView = container
     }
 
-    func updateStatus(width: Int, height: Int, frames: Int, preview: CGImage?) {
+    func updateStatus(width: Int, height: Int, frames: Int, preview: CGImage?, hint: String, canUndo: Bool) {
         statsLabel.stringValue = "\(width) × \(height) px  ·  \(frames) 帧"
+        hintLabel.stringValue = hint
+        undoButton.isEnabled = canUndo
+        undoButton.alphaValue = canUndo ? 1.0 : 0.45
         if let cg = preview {
             previewView.image = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
         }
+    }
+
+    func updateHint(_ hint: String) {
+        hintLabel.stringValue = hint
     }
 
     func setAutoScrollState(_ running: Bool) {

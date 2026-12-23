@@ -1,20 +1,155 @@
 import AppKit
 import Foundation
 
-public final class FinderActionExecutor {
+public struct BatchOperationFailure: Equatable, Sendable {
+    public let path: String
+    public let reason: String
+}
+
+public struct BatchOperationResult: Equatable, Sendable {
+    public let succeededPaths: [String]
+    public let failures: [BatchOperationFailure]
+}
+
+public enum IPCAuthorizationDecision: Equatable {
+    case allowed
+    case denied(String)
+}
+
+public final class FinderActionExecutor: @unchecked Sendable {
     public static let shared = FinderActionExecutor()
 
     private var cutPaths: [String] = []
     private let fm = FileManager.default
+    private let fileQueue = DispatchQueue(label: "com.local.RightClickPro.finder.fileops")
 
     private init() {}
 
     public var hasCutItems: Bool { !cutPaths.isEmpty }
 
-    public func execute(_ payload: IPCPayload) {
+    /// Pure authorization & feature-gate check (easy to unit test).
+    public static func authorize(
+        payload: IPCPayload,
+        isInternalCall: Bool,
+        expectedToken: String?,
+        config: FinderMenuConfig
+    ) -> IPCAuthorizationDecision {
+        // External file-mutating requests must carry the valid local IPC token.
+        if !isInternalCall && payload.action.isFileMutating {
+            guard let expected = expectedToken, !expected.isEmpty, payload.authToken == expected else {
+                return .denied("拒绝未授权的外部文件操作请求")
+            }
+        }
+
+        // Validate paths against traversal / null bytes.
+        if let dir = payload.targetDirectory, !dir.isEmpty, !ImageFileHelper.isSafeAbsolutePath(dir) {
+            return .denied("目标目录路径不合法")
+        }
+        for path in payload.selectedPaths {
+            if !ImageFileHelper.isSafeAbsolutePath(path) {
+                return .denied("所选文件路径不合法")
+            }
+        }
+
+        // Always re-check current feature toggles at the execution layer.
+        switch payload.action {
+        case .screenshotToFolder, .scrollingCaptureToFolder, .screenRecordToFolder,
+             .pinImages, .annotateImage, .ocrImage:
+            if !isInternalCall && !config.enableScreenshotActions {
+                return .denied("截屏联动功能已在设置中禁用")
+            }
+        case .convertImage:
+            if !config.enableImageTools {
+                return .denied("图片工具已在设置中禁用")
+            }
+        case .newFile:
+            if !config.enableNewFile {
+                return .denied("新建文件功能已在设置中禁用")
+            }
+        case .copyPath, .copyName:
+            if !config.enableCopyPathAndName {
+                return .denied("拷贝路径/名称功能已在设置中禁用")
+            }
+        case .cutFiles, .pasteFiles:
+            if !config.enableCutAndPaste {
+                return .denied("剪切/粘贴功能已在设置中禁用")
+            }
+        case .trashFiles:
+            if !config.enableMoveToTrash {
+                return .denied("移到废纸篓功能已在设置中禁用")
+            }
+        case .deleteDirectly:
+            if !config.enableDeleteDirectly {
+                return .denied("永久删除功能未启用（默认关闭以确保数据安全）")
+            }
+        case .openInApp:
+            if !config.enableOpenWithApps {
+                return .denied("自定义 App 打开功能已在设置中禁用")
+            }
+        case .openCommonPath, .addCommonPath:
+            if !config.enableCommonPaths {
+                return .denied("常用目录功能已在设置中禁用")
+            }
+        case .toggleHiddenFiles, .hideSelected, .unhideSelected:
+            if !config.enableHiddenFileToggle {
+                return .denied("隐藏文件功能已在设置中禁用")
+            }
+        case .openPreferences:
+            break
+        }
+
+        return .allowed
+    }
+
+    public func execute(_ payload: IPCPayload, isInternalCall: Bool = false) {
         DispatchQueue.main.async {
+            let config = AppConfigStore.load().finder
+            let expectedToken = AppConfigStore.readIPCToken()
+            let decision = Self.authorize(
+                payload: payload,
+                isInternalCall: isInternalCall,
+                expectedToken: expectedToken,
+                config: config
+            )
+            if case .denied(let reason) = decision {
+                NSLog("[RightClickPro] IPC denied (\(payload.action.rawValue)): \(reason)")
+                ToastHUD.show(reason, duration: 2.5)
+                return
+            }
             self.handle(payload)
         }
+    }
+
+    /// Pure batch mover used by paste logic and unit tests; only succeeded items are removed from pending list.
+    public static func moveBatch(sourcePaths: [String], into targetDir: URL) -> BatchOperationResult {
+        let fm = FileManager.default
+        var succeeded: [String] = []
+        var failures: [BatchOperationFailure] = []
+
+        for srcPath in sourcePaths {
+            let srcURL = URL(fileURLWithPath: srcPath)
+            guard fm.fileExists(atPath: srcPath) else {
+                failures.append(BatchOperationFailure(path: srcPath, reason: "源文件不存在"))
+                continue
+            }
+            if srcURL.deletingLastPathComponent().standardizedFileURL == targetDir.standardizedFileURL {
+                failures.append(BatchOperationFailure(path: srcPath, reason: "源目录与目标目录相同"))
+                continue
+            }
+            var destURL = targetDir.appendingPathComponent(srcURL.lastPathComponent)
+            if fm.fileExists(atPath: destURL.path) {
+                let base = srcURL.deletingPathExtension().lastPathComponent
+                let ext = srcURL.pathExtension
+                destURL = uniqueFileURL(in: targetDir, baseName: base, ext: ext)
+            }
+            do {
+                try fm.moveItem(at: srcURL, to: destURL)
+                succeeded.append(srcPath)
+            } catch {
+                failures.append(BatchOperationFailure(path: srcPath, reason: error.localizedDescription))
+            }
+        }
+        return BatchOperationResult(succeededPaths: succeeded, failures: failures)
     }
 
     private func handle(_ payload: IPCPayload) {
@@ -23,10 +158,7 @@ public final class FinderActionExecutor {
 
         switch payload.action {
         case .screenshotToFolder:
-            ScreenshotOverlayController.shared.startCapture(
-                mode: .interactive,
-                saveDirectory: targetDir
-            )
+            ScreenshotOverlayController.shared.startCapture(mode: .interactive, saveDirectory: targetDir)
 
         case .scrollingCaptureToFolder:
             ScrollingCaptureController.shared.startScrollingCapture(saveDirectory: targetDir)
@@ -59,7 +191,7 @@ public final class FinderActionExecutor {
                 ToastHUD.show("无法读取所选图片")
                 return
             }
-            OCRResultWindowController.present(cgImage: cg, title: "OCR — \(first.lastPathComponent)")
+            OCRResultWindowController.handleOCRRequest(cgImage: cg, title: "OCR — \(first.lastPathComponent)")
 
         case .convertImage:
             guard let raw = payload.argument, let target = ImageConvertTarget(rawValue: raw) else { return }
@@ -80,15 +212,13 @@ public final class FinderActionExecutor {
         case .copyPath:
             let paths = !payload.selectedPaths.isEmpty ? payload.selectedPaths : (targetDir.map { [$0.path] } ?? [])
             guard !paths.isEmpty else { return }
-            let joined = paths.joined(separator: "\n")
-            copyString(joined)
+            copyString(paths.joined(separator: "\n"))
             ToastHUD.show("已复制 \(paths.count) 条路径")
 
         case .copyName:
             let items = !selectedURLs.isEmpty ? selectedURLs : (targetDir.map { [$0] } ?? [])
             guard !items.isEmpty else { return }
-            let names = items.map { $0.lastPathComponent }.joined(separator: "\n")
-            copyString(names)
+            copyString(items.map { $0.lastPathComponent }.joined(separator: "\n"))
             ToastHUD.show("已复制名称：\(items.first?.lastPathComponent ?? "")")
 
         case .cutFiles:
@@ -106,6 +236,9 @@ public final class FinderActionExecutor {
             }
             pasteCutFiles(into: dir)
 
+        case .trashFiles:
+            moveToTrash(selectedURLs)
+
         case .deleteDirectly:
             deleteFilesDirectly(selectedURLs)
 
@@ -117,8 +250,7 @@ public final class FinderActionExecutor {
         case .openCommonPath:
             guard let rawPath = payload.argument else { return }
             let expanded = AppConfigStore.expandTilde(rawPath)
-            let url = URL(fileURLWithPath: expanded, isDirectory: true)
-            NSWorkspace.shared.open(url)
+            NSWorkspace.shared.open(URL(fileURLWithPath: expanded, isDirectory: true))
 
         case .addCommonPath:
             guard let dir = targetDir ?? selectedURLs.first else { return }
@@ -138,29 +270,177 @@ public final class FinderActionExecutor {
         }
     }
 
-    // MARK: - Helpers
+    // MARK: - Batch Operations
 
     private func convertImages(_ urls: [URL], to target: ImageConvertTarget) {
-        DispatchQueue.global(qos: .userInitiated).async {
-            var success = 0
-            var lastError: String?
+        fileQueue.async {
+            var succeeded: [String] = []
+            var failures: [BatchOperationFailure] = []
             for url in urls {
                 do {
                     _ = try ImageConverterService.convert(sourceURL: url, to: target)
-                    success += 1
+                    succeeded.append(url.path)
                 } catch {
-                    lastError = error.localizedDescription
+                    failures.append(BatchOperationFailure(path: url.path, reason: error.localizedDescription))
                 }
             }
             DispatchQueue.main.async {
-                if success > 0 {
-                    ToastHUD.show("已完成 \(success) 张图片转换为 .\(target.fileExtension)")
-                } else if let err = lastError {
-                    ToastHUD.show(err, duration: 2.5)
+                if failures.isEmpty {
+                    ToastHUD.show("已完成 \(succeeded.count) 张图片转换为 .\(target.fileExtension)")
+                } else {
+                    self.presentBatchResultAlert(
+                        title: "图片转换完成（成功 \(succeeded.count) / 失败 \(failures.count)）",
+                        failures: failures,
+                        retryTitle: "重试失败项"
+                    ) {
+                        let retryURLs = failures.map { URL(fileURLWithPath: $0.path) }
+                        self.convertImages(retryURLs, to: target)
+                    }
                 }
             }
         }
     }
+
+    private func pasteCutFiles(into targetDir: URL) {
+        let pending = cutPaths
+        guard !pending.isEmpty else {
+            ToastHUD.show("当前没有已剪切的文件")
+            return
+        }
+
+        fileQueue.async {
+            let result = Self.moveBatch(sourcePaths: pending, into: targetDir)
+            DispatchQueue.main.async {
+                // Only remove succeeded paths; keep failed ones so user can retry safely without duplicating!
+                let succeededSet = Set(result.succeededPaths)
+                self.cutPaths.removeAll { succeededSet.contains($0) }
+
+                if result.failures.isEmpty {
+                    ToastHUD.show("已移动 \(result.succeededPaths.count) 项到 \(targetDir.lastPathComponent)")
+                } else {
+                    self.presentBatchResultAlert(
+                        title: "移动完成（成功 \(result.succeededPaths.count) / 失败 \(result.failures.count)）",
+                        failures: result.failures,
+                        retryTitle: "重试失败项"
+                    ) {
+                        self.pasteCutFiles(into: targetDir)
+                    }
+                }
+            }
+        }
+    }
+
+    private func moveToTrash(_ urls: [URL]) {
+        guard !urls.isEmpty else {
+            ToastHUD.show("请先选择要移到废纸篓的文件")
+            return
+        }
+        fileQueue.async {
+            var succeeded: [String] = []
+            var failures: [BatchOperationFailure] = []
+            for url in urls {
+                do {
+                    try self.fm.trashItem(at: url, resultingItemURL: nil)
+                    succeeded.append(url.path)
+                } catch {
+                    failures.append(BatchOperationFailure(path: url.path, reason: error.localizedDescription))
+                }
+            }
+            DispatchQueue.main.async {
+                if failures.isEmpty {
+                    ToastHUD.show("已移到废纸篓：\(succeeded.count) 项")
+                } else {
+                    self.presentBatchResultAlert(
+                        title: "移到废纸篓（成功 \(succeeded.count) / 失败 \(failures.count)）",
+                        failures: failures,
+                        retryTitle: "重试失败项"
+                    ) {
+                        self.moveToTrash(failures.map { URL(fileURLWithPath: $0.path) })
+                    }
+                }
+            }
+        }
+    }
+
+    /// Permanent deletion ALWAYS requires explicit confirmation with full path list & Cancel as default button.
+    /// Legacy `confirmBeforeDelete = false` cannot bypass this safety requirement.
+    private func deleteFilesDirectly(_ urls: [URL]) {
+        guard !urls.isEmpty else {
+            ToastHUD.show("请先选择要删除的文件")
+            return
+        }
+
+        let alert = NSAlert()
+        alert.alertStyle = .critical
+        alert.messageText = "确认永久删除这 \(urls.count) 项？"
+        alert.informativeText = "所选项目将被立即永久删除，不会进入废纸篓且无法恢复。请仔细核对以下完整路径："
+
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 420, height: min(160, max(54, urls.count * 22 + 12))))
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+        let textView = NSTextView(frame: scroll.bounds)
+        textView.isEditable = false
+        textView.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        textView.string = urls.map { $0.path }.joined(separator: "\n")
+        scroll.documentView = textView
+        alert.accessoryView = scroll
+
+        // Cancel is ALWAYS the default (Return) button!
+        let cancelBtn = alert.addButton(withTitle: "取消")
+        cancelBtn.keyEquivalent = "\r"
+        let deleteBtn = alert.addButton(withTitle: "永久删除")
+        deleteBtn.hasDestructiveAction = true
+        deleteBtn.keyEquivalent = ""
+
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+
+        fileQueue.async {
+            var succeeded: [String] = []
+            var failures: [BatchOperationFailure] = []
+            for url in urls {
+                do {
+                    try self.fm.removeItem(at: url)
+                    succeeded.append(url.path)
+                } catch {
+                    failures.append(BatchOperationFailure(path: url.path, reason: error.localizedDescription))
+                }
+            }
+            DispatchQueue.main.async {
+                if failures.isEmpty {
+                    ToastHUD.show("已永久删除 \(succeeded.count) 项")
+                } else {
+                    self.presentBatchResultAlert(
+                        title: "永久删除（成功 \(succeeded.count) / 失败 \(failures.count)）",
+                        failures: failures,
+                        retryTitle: "重试失败项"
+                    ) {
+                        self.deleteFilesDirectly(failures.map { URL(fileURLWithPath: $0.path) })
+                    }
+                }
+            }
+        }
+    }
+
+    private func presentBatchResultAlert(
+        title: String,
+        failures: [BatchOperationFailure],
+        retryTitle: String,
+        onRetry: @escaping () -> Void
+    ) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = title
+        alert.informativeText = failures.map { "\($0.path)\n  原因：\($0.reason)" }.joined(separator: "\n")
+        alert.addButton(withTitle: retryTitle)
+        alert.addButton(withTitle: "关闭")
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertFirstButtonReturn {
+            onRetry()
+        }
+    }
+
+    // MARK: - New File & Helpers
 
     private func handleNewFile(in directory: URL, argument: String?) {
         let config = AppConfigStore.load()
@@ -172,21 +452,29 @@ public final class FinderActionExecutor {
         let template: FileTemplateItem? = config.finder.newFileTemplates.first { $0.id == argument }
             ?? config.finder.newFileTemplates.first { $0.fileExtension == argument }
         let ext = template?.fileExtension ?? "txt"
-        let dest = uniqueFileURL(in: directory, baseName: "未命名", ext: ext)
+        let dest = Self.uniqueFileURL(in: directory, baseName: "未命名", ext: ext)
 
-        do {
-            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
-            guard fm.isWritableFile(atPath: directory.path) else {
-                ToastHUD.show("新建失败：没有此目录的写入权限（\(directory.lastPathComponent)）", duration: 2.5)
-                return
+        fileQueue.async {
+            do {
+                try self.fm.createDirectory(at: directory, withIntermediateDirectories: true)
+                guard self.fm.isWritableFile(atPath: directory.path) else {
+                    DispatchQueue.main.async {
+                        ToastHUD.show("新建失败：没有此目录的写入权限（\(directory.lastPathComponent)）", duration: 2.5)
+                    }
+                    return
+                }
+                try self.createFile(at: dest, template: template)
+                DispatchQueue.main.async {
+                    ToastHUD.show("已新建：\(dest.lastPathComponent)")
+                    if config.finder.autoOpenAfterCreateFile {
+                        NSWorkspace.shared.open(dest)
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    ToastHUD.show("新建失败：\(error.localizedDescription)", duration: 2.5)
+                }
             }
-            try createFile(at: dest, template: template)
-            ToastHUD.show("已新建：\(dest.lastPathComponent)")
-            if config.finder.autoOpenAfterCreateFile {
-                NSWorkspace.shared.open(dest)
-            }
-        } catch {
-            ToastHUD.show("新建失败：\(error.localizedDescription)", duration: 2.5)
         }
     }
 
@@ -205,7 +493,10 @@ public final class FinderActionExecutor {
 
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         let rawName = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !rawName.isEmpty else { return }
+        guard !rawName.isEmpty, !rawName.contains("/"), rawName != "..", rawName != "." else {
+            ToastHUD.show("文件名不合法")
+            return
+        }
 
         let fileURL = directory.appendingPathComponent(rawName)
         let ext = fileURL.pathExtension.lowercased()
@@ -214,7 +505,7 @@ public final class FinderActionExecutor {
 
         let finalURL: URL
         if fm.fileExists(atPath: fileURL.path) {
-            finalURL = uniqueFileURL(
+            finalURL = Self.uniqueFileURL(
                 in: directory,
                 baseName: fileURL.deletingPathExtension().lastPathComponent,
                 ext: ext.isEmpty ? "txt" : ext
@@ -223,19 +514,27 @@ public final class FinderActionExecutor {
             finalURL = fileURL
         }
 
-        do {
-            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
-            guard fm.isWritableFile(atPath: directory.path) else {
-                ToastHUD.show("新建失败：没有此目录的写入权限（\(directory.lastPathComponent)）", duration: 2.5)
-                return
+        fileQueue.async {
+            do {
+                try self.fm.createDirectory(at: directory, withIntermediateDirectories: true)
+                guard self.fm.isWritableFile(atPath: directory.path) else {
+                    DispatchQueue.main.async {
+                        ToastHUD.show("新建失败：没有此目录的写入权限（\(directory.lastPathComponent)）", duration: 2.5)
+                    }
+                    return
+                }
+                try self.createFile(at: finalURL, template: matchingTemplate)
+                DispatchQueue.main.async {
+                    ToastHUD.show("已新建：\(finalURL.lastPathComponent)")
+                    if config.finder.autoOpenAfterCreateFile {
+                        NSWorkspace.shared.open(finalURL)
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    ToastHUD.show("新建失败：\(error.localizedDescription)", duration: 2.5)
+                }
             }
-            try createFile(at: finalURL, template: matchingTemplate)
-            ToastHUD.show("已新建：\(finalURL.lastPathComponent)")
-            if config.finder.autoOpenAfterCreateFile {
-                NSWorkspace.shared.open(finalURL)
-            }
-        } catch {
-            ToastHUD.show("新建失败：\(error.localizedDescription)", duration: 2.5)
         }
     }
 
@@ -262,7 +561,8 @@ public final class FinderActionExecutor {
         }
     }
 
-    private func uniqueFileURL(in directory: URL, baseName: String, ext: String) -> URL {
+    public static func uniqueFileURL(in directory: URL, baseName: String, ext: String) -> URL {
+        let fm = FileManager.default
         let suffix = ext.isEmpty ? "" : ".\(ext)"
         var candidate = directory.appendingPathComponent("\(baseName)\(suffix)")
         var idx = 2
@@ -271,75 +571,6 @@ public final class FinderActionExecutor {
             idx += 1
         }
         return candidate
-    }
-
-    private func pasteCutFiles(into targetDir: URL) {
-        guard !cutPaths.isEmpty else {
-            ToastHUD.show("当前没有已剪切的文件")
-            return
-        }
-
-        var moved = 0
-        var lastError: String?
-        for srcPath in cutPaths {
-            let srcURL = URL(fileURLWithPath: srcPath)
-            guard fm.fileExists(atPath: srcPath) else { continue }
-            var destURL = targetDir.appendingPathComponent(srcURL.lastPathComponent)
-            if srcURL.deletingLastPathComponent().standardizedFileURL == targetDir.standardizedFileURL {
-                continue
-            }
-            if fm.fileExists(atPath: destURL.path) {
-                let base = srcURL.deletingPathExtension().lastPathComponent
-                let ext = srcURL.pathExtension
-                destURL = uniqueFileURL(in: targetDir, baseName: base, ext: ext)
-            }
-            do {
-                try fm.moveItem(at: srcURL, to: destURL)
-                moved += 1
-            } catch {
-                lastError = error.localizedDescription
-            }
-        }
-        cutPaths.removeAll()
-        if moved > 0 {
-            ToastHUD.show("已移动 \(moved) 项到 \(targetDir.lastPathComponent)")
-        } else if let err = lastError {
-            ToastHUD.show("移动失败：\(err)")
-        } else {
-            ToastHUD.show("未移动任何文件")
-        }
-    }
-
-    private func deleteFilesDirectly(_ urls: [URL]) {
-        guard !urls.isEmpty else {
-            ToastHUD.show("请先选择要删除的文件")
-            return
-        }
-        let config = AppConfigStore.load().finder
-        if config.confirmBeforeDelete {
-            let alert = NSAlert()
-            alert.alertStyle = .warning
-            alert.messageText = "确定要彻底删除所选的 \(urls.count) 项吗？"
-            let preview = urls.prefix(3).map { $0.lastPathComponent }.joined(separator: "、")
-            alert.informativeText = "\(preview)\(urls.count > 3 ? " 等" : "")将被永久删除，不会进入废纸篓且无法恢复。"
-            alert.addButton(withTitle: "彻底删除")
-            alert.addButton(withTitle: "取消")
-            NSApp.activate(ignoringOtherApps: true)
-            guard alert.runModal() == .alertFirstButtonReturn else { return }
-        }
-
-        var deleted = 0
-        for url in urls {
-            do {
-                try fm.removeItem(at: url)
-                deleted += 1
-            } catch {
-                ToastHUD.show("删除失败：\(error.localizedDescription)")
-            }
-        }
-        if deleted > 0 {
-            ToastHUD.show("已彻底删除 \(deleted) 项")
-        }
     }
 
     private func open(_ targets: [URL], withAppAt appURL: URL) {
@@ -376,35 +607,47 @@ public final class FinderActionExecutor {
         config.finder.commonPaths.append(
             CommonPathItem(displayName: dirURL.lastPathComponent, path: dirURL.path, enabled: true)
         )
-        AppConfigStore.save(config)
-        NotificationCenter.default.post(name: AppConfigStore.configDidChangeNotification, object: nil)
-        ToastHUD.show("已添加常用目录：\(dirURL.lastPathComponent)")
+        do {
+            try AppConfigStore.saveOrThrow(config)
+            NotificationCenter.default.post(name: AppConfigStore.configDidChangeNotification, object: nil)
+            ToastHUD.show("已添加常用目录：\(dirURL.lastPathComponent)")
+        } catch {
+            ToastHUD.show(error.localizedDescription, duration: 2.5)
+        }
     }
 
     private func toggleGlobalHiddenFiles() {
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
-        task.arguments = ["read", "com.apple.finder", "AppleShowAllFiles"]
-        let pipe = Pipe()
-        task.standardOutput = pipe
-        try? task.run()
-        task.waitUntilExit()
-        let current = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "0"
-        let nextBool = (current == "1" || current == "true" || current == "yes") ? "false" : "true"
+        fileQueue.async {
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
+            task.arguments = ["read", "com.apple.finder", "AppleShowAllFiles"]
+            let pipe = Pipe()
+            task.standardOutput = pipe
+            try? task.run()
+            task.waitUntilExit()
+            let current = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "0"
+            let nextBool = (current == "1" || current == "true" || current == "yes") ? "false" : "true"
 
-        runShellCommand("/usr/bin/defaults", ["write", "com.apple.finder", "AppleShowAllFiles", "-bool", nextBool])
-        runShellCommand("/usr/bin/killall", ["Finder"])
-        ToastHUD.show(nextBool == "true" ? "已显示隐藏文件" : "已隐藏系统隐藏文件")
+            self.runShellCommand("/usr/bin/defaults", ["write", "com.apple.finder", "AppleShowAllFiles", "-bool", nextBool])
+            self.runShellCommand("/usr/bin/killall", ["Finder"])
+            DispatchQueue.main.async {
+                ToastHUD.show(nextBool == "true" ? "已显示隐藏文件" : "已隐藏系统隐藏文件")
+            }
+        }
     }
 
     private func setHiddenFlag(_ hidden: Bool, for urls: [URL]) {
         guard !urls.isEmpty else { return }
-        let flag = hidden ? "hidden" : "nohidden"
-        var args = [flag]
-        args.append(contentsOf: urls.map { $0.path })
-        runShellCommand("/usr/bin/chflags", args)
-        ToastHUD.show(hidden ? "已隐藏所选项目" : "已取消隐藏所选项目")
+        fileQueue.async {
+            let flag = hidden ? "hidden" : "nohidden"
+            var args = [flag]
+            args.append(contentsOf: urls.map { $0.path })
+            self.runShellCommand("/usr/bin/chflags", args)
+            DispatchQueue.main.async {
+                ToastHUD.show(hidden ? "已隐藏所选项目" : "已取消隐藏所选项目")
+            }
+        }
     }
 
     private func runShellCommand(_ path: String, _ args: [String]) {

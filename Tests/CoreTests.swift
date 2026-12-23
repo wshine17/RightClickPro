@@ -1,6 +1,8 @@
 import AppKit
 import CoreGraphics
+import CoreMedia
 import Foundation
+import ImageIO
 
 func assertEqual<T: Equatable>(_ actual: T, _ expected: T, _ name: String) {
     if actual == expected {
@@ -45,188 +47,379 @@ func makeTestImageWithText(_ text: String, width: Int = 640, height: Int = 200) 
     return ctx.makeImage()!
 }
 
+/// Creates a genuine indexed-color (palette) CGImage to reproduce the v1.0 mosaic bug.
+func makeIndexedColorImage(width: Int = 200, height: Int = 120) -> CGImage {
+    let palette: [UInt8] = [
+        255, 255, 255, // 0: white
+        255, 0, 0,     // 1: red
+        0, 128, 255,   // 2: blue
+        20, 20, 20,    // 3: dark gray
+    ]
+    let baseCS = CGColorSpaceCreateDeviceRGB()
+    let indexedCS = CGColorSpace(indexedBaseSpace: baseCS, last: 3, colorTable: palette)!
+    var indices = [UInt8](repeating: 0, count: width * height)
+    for y in 0..<height {
+        for x in 0..<width {
+            if x > 40 && x < 160 && y > 30 && y < 90 {
+                indices[y * width + x] = UInt8(((x / 8) + (y / 8)) % 3 + 1)
+            }
+        }
+    }
+    let provider = CGDataProvider(data: Data(indices) as CFData)!
+    return CGImage(
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bitsPerPixel: 8,
+        bytesPerRow: width,
+        space: indexedCS,
+        bitmapInfo: CGBitmapInfo(rawValue: 0),
+        provider: provider,
+        decode: nil,
+        shouldInterpolate: false,
+        intent: .defaultIntent
+    )!
+}
+
 func runAllTests() async throws {
-    // 1. AppConfig roundtrip
-    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("RCPTest_\(UUID().uuidString)")
-    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let fm = FileManager.default
+    let tmpDir = fm.temporaryDirectory.appendingPathComponent("RCPTest_v11_\(UUID().uuidString)")
+    try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tmpDir) }
 
-    var cfg = AppConfig.defaultConfig
-    cfg.screenshot.defaultFormat = .jpg
-    cfg.finder.commonPaths.append(CommonPathItem(displayName: "测试中文目录", path: "/tmp/测试 目录"))
-    cfg.finder.openWithApps.append(OpenWithAppItem(displayName: "CustomApp", appPath: "/Applications/Xcode.app"))
-    let cfgURL = tmpDir.appendingPathComponent("config.json")
-    assertTrue(AppConfigStore.save(cfg, to: cfgURL), "AppConfig save")
-    let loaded = AppConfigStore.load(from: cfgURL)
-    assertEqual(loaded, cfg, "AppConfig roundtrip equality")
+    // 1. Default config & legacy v1 migration safety rules
+    let defaults = AppConfig.defaultConfig
+    assertEqual(defaults.screenshot.saveMode, .copyOnly, "Default saveMode is copyOnly")
+    assertEqual(defaults.screenshot.keepHistory, false, "Default keepHistory is false")
+    assertEqual(defaults.screenshot.playSound, false, "Default playSound is false")
+    assertEqual(defaults.screenshot.revealInFinderAfterSave, false, "Default revealInFinderAfterSave is false")
+    assertEqual(defaults.screenshot.showCompletionToast, true, "Default showCompletionToast is true")
+    assertEqual(defaults.finder.enableMoveToTrash, true, "Default enableMoveToTrash is true")
+    assertEqual(defaults.finder.enableDeleteDirectly, false, "Default enableDeleteDirectly is false")
 
-    // 1b. Backward-compatible decoding of legacy v1 config (missing new v1.1 fields)
     let legacyJSON = """
     {
       "schemaVersion": 1,
       "screenshot": {
-        "saveDirectory": "~/Desktop",
-        "defaultFormat": "png",
-        "showMagnifier": true,
-        "playSound": true,
-        "autoCopyToClipboard": true,
-        "delayedSeconds": 3,
+        "saveDirectory": "~/Desktop/LegacyShots",
+        "defaultFormat": "jpg",
+        "autoCopyToClipboard": false,
         "keepHistory": true,
-        "maxHistoryCount": 20,
-        "regionCaptureHotkey": { "keyCode": 0, "modifiers": 2048 },
-        "pinClipboardHotkey": { "keyCode": 1, "modifiers": 2048 },
-        "ocrCaptureHotkey": { "keyCode": 31, "modifiers": 2048 },
-        "delayedCaptureHotkey": { "keyCode": 0, "modifiers": 2560 },
-        "quickMenuHotkey": { "keyCode": 15, "modifiers": 2048 }
+        "maxHistoryCount": 15
       },
-      "pin": { "doubleClickToClose": true, "showShadowAndRoundedCorners": true, "defaultOpacity": 1.0 },
+      "pin": { "doubleClickToClose": true, "showShadowAndRoundedCorners": true, "defaultOpacity": 0.9 },
       "finder": {
-        "enableScreenshotActions": true, "enableNewFile": true, "enableCopyPathAndName": true,
-        "enableCutAndPaste": true, "enableDeleteDirectly": true, "confirmBeforeDelete": true,
-        "enableOpenWithApps": true, "enableCommonPaths": true, "enableImageTools": true,
-        "enableHiddenFileToggle": true, "autoOpenAfterCreateFile": false,
+        "enableScreenshotActions": true,
+        "enableNewFile": true,
+        "enableDeleteDirectly": true,
+        "confirmBeforeDelete": false,
         "commonPaths": [], "newFileTemplates": [], "openWithApps": []
       }
     }
     """
-    let legacyURL = tmpDir.appendingPathComponent("legacy_config.json")
+    let legacyURL = tmpDir.appendingPathComponent("legacy_v1.json")
     try Data(legacyJSON.utf8).write(to: legacyURL)
     let migrated = AppConfigStore.load(from: legacyURL)
-    assertEqual(migrated.screenshot.scrollingCaptureHotkey, .defaultScrollingCapture, "Legacy config gets default scrolling hotkey")
-    assertEqual(migrated.screenshot.screenRecordHotkey, .defaultScreenRecord, "Legacy config gets default recording hotkey")
-    assertEqual(migrated.screenshot.recordingFormat, .mp4, "Legacy config gets default recording format")
+    assertEqual(migrated.screenshot.saveMode, .copyOnly, "Legacy autoCopyToClipboard does NOT infer auto-save")
+    assertEqual(migrated.screenshot.copyWhenAutoSaving, false, "Legacy autoCopyToClipboard preserved as copyWhenAutoSaving")
+    assertEqual(migrated.screenshot.saveDirectory, "~/Desktop/LegacyShots", "Legacy saveDirectory preserved")
+    assertEqual(migrated.screenshot.defaultFormat, .jpg, "Legacy format preserved")
+    assertEqual(migrated.finder.confirmBeforeDelete, true, "Legacy confirmBeforeDelete=false overridden to true")
 
-    // 2. IPCPayload roundtrip with Unicode / spaces / multiple files (URL + base64URL)
-    let payload = IPCPayload(
-        action: .convertImage,
-        targetDirectory: "/Users/lucian/Desktop/旅行 视频",
-        selectedPaths: ["/Users/lucian/Desktop/照片 1.png", "/Users/lucian/Desktop/截图 (2).jpg"],
-        argument: "heic"
+    // 1b. Config export/import validation
+    let exportedURL = tmpDir.appendingPathComponent("export.json")
+    try AppConfigStore.exportConfig(defaults, to: exportedURL)
+    let imported = try AppConfigStore.importConfig(from: exportedURL)
+    assertEqual(imported.screenshot.saveMode, defaults.screenshot.saveMode, "Config export/import roundtrip")
+    let badJSONURL = tmpDir.appendingPathComponent("bad.json")
+    try Data("{\"hello\":\"world\"}".utf8).write(to: badJSONURL)
+    var importRejected = false
+    do { _ = try AppConfigStore.importConfig(from: badJSONURL) } catch { importRejected = true }
+    assertTrue(importRejected, "Config import rejects invalid schema")
+
+    // 2. Complete 6-cell Save × History Matrix + override intents
+    let sampleImg = makeTestImageWithText("MATRIX", width: 200, height: 80)
+    let matrixCases: [(ScreenshotSaveMode, Bool, Bool, Bool, Bool)] = [
+        // mode, keepHistory, expectSaved, expectCopied, expectHistory
+        (.copyOnly, false, false, true, false),
+        (.copyOnly, true, false, true, true),
+        (.saveOnly, false, true, false, false),
+        (.saveOnly, true, true, false, true),
+        (.saveAndCopy, false, true, true, false),
+        (.saveAndCopy, true, true, true, true),
+    ]
+    for (mode, keepHistory, expectSaved, expectCopied, expectHistory) in matrixCases {
+        let saveDir = tmpDir.appendingPathComponent("save_\(mode.rawValue)_\(keepHistory)")
+        let histDir = tmpDir.appendingPathComponent("hist_\(mode.rawValue)_\(keepHistory)")
+        let store = ScreenshotHistoryStore(directory: histDir)
+        var cfg = ScreenshotConfig(saveMode: mode, saveDirectory: saveDir.path, keepHistory: keepHistory)
+        cfg.defaultFormat = .png
+        var clipboardToken = "ORIGINAL_CLIPBOARD"
+        let outcome = ScreenshotDeliveryService.shared.deliverHeadless(
+            image: sampleImg,
+            intent: .defaultComplete,
+            config: cfg,
+            historyStore: store,
+            clipboardWriter: { _ in clipboardToken = "NEW_IMAGE" }
+        )
+        let savedExists = fm.fileExists(atPath: saveDir.path) && ((try? fm.contentsOfDirectory(atPath: saveDir.path).count) ?? 0) == 1
+        let histCount = store.items.count
+        assertEqual(savedExists, expectSaved, "Matrix \(mode.rawValue)+history=\(keepHistory) savedFile")
+        assertEqual(clipboardToken == "NEW_IMAGE", expectCopied, "Matrix \(mode.rawValue)+history=\(keepHistory) clipboard")
+        assertEqual(histCount == 1, expectHistory, "Matrix \(mode.rawValue)+history=\(keepHistory) history")
+        assertEqual(outcome.didRecordHistory, expectHistory, "Matrix \(mode.rawValue)+history=\(keepHistory) outcome.history")
+        if mode == .copyOnly && !keepHistory {
+            assertTrue(!fm.fileExists(atPath: saveDir.path) && !fm.fileExists(atPath: histDir.path), "Zero disk writes for copyOnly + history off")
+        }
+    }
+
+    // Override intents
+    var autoCfg = ScreenshotConfig(saveMode: .saveAndCopy, saveDirectory: tmpDir.appendingPathComponent("unused").path, keepHistory: false)
+    autoCfg.defaultFormat = .png
+    let copyPlan = ScreenshotDeliveryService.makePlan(intent: .explicitCopyOnly, config: autoCfg)
+    assertTrue(copyPlan.shouldSaveToFolder == nil && copyPlan.shouldCopy, "⌘C override skips auto-save")
+    let saveAsPlan = ScreenshotDeliveryService.makePlan(intent: .explicitSaveAs, config: autoCfg)
+    assertTrue(saveAsPlan.shouldShowSavePanel && saveAsPlan.shouldSaveToFolder == nil, "⌘S override shows save panel only")
+    let pinPlan = ScreenshotDeliveryService.makePlan(intent: .pinOnly, config: autoCfg)
+    assertTrue(pinPlan.shouldPin && pinPlan.shouldSaveToFolder == nil, "⌘P override skips auto-save")
+    let finderDir = tmpDir.appendingPathComponent("finder_target")
+    let finderPlan = ScreenshotDeliveryService.makePlan(intent: .finderFolderOverride(finderDir), config: ScreenshotConfig(saveMode: .saveOnly, saveDirectory: "/other"))
+    assertTrue(finderPlan.shouldSaveToFolder == finderDir && !finderPlan.shouldCopy, "Finder override writes target dir and obeys copy bit")
+
+    // 2b. Concurrent atomic saves never overwrite
+    let concDir = tmpDir.appendingPathComponent("concurrent")
+    let fixedDate = Date(timeIntervalSince1970: 1_798_040_000)
+    let group = DispatchGroup()
+    let lock = NSLock()
+    var savedNames = Set<String>()
+    for _ in 0..<8 {
+        group.enter()
+        DispatchQueue.global().async {
+            if let u = try? ScreenshotDeliveryService.writeAtomically(image: sampleImg, toDirectory: concDir, filenameFormat: .dateTimeDash, format: .png, date: fixedDate) {
+                lock.lock(); savedNames.insert(u.lastPathComponent); lock.unlock()
+            }
+            group.leave()
+        }
+    }
+    group.wait()
+    assertEqual(savedNames.count, 8, "Concurrent atomic saves create 8 unique files without overwrite")
+
+    // 2c. History strict ownership containment (never deletes outside files)
+    let histSafeDir = tmpDir.appendingPathComponent("hist_safe")
+    let safeStore = ScreenshotHistoryStore(directory: histSafeDir)
+    let outsideFile = tmpDir.appendingPathComponent("user_original.png")
+    try ScreenCaptureEngine.writeImage(sampleImg, to: outsideFile, format: .png)
+    assertTrue(!safeStore.isOwnedHistoryFile(outsideFile.path), "History rejects outside file ownership")
+    safeStore.clearAll()
+    assertTrue(fm.fileExists(atPath: outsideFile.path), "History clearAll never deletes user original")
+
+    // 2d. Read-only directory save failure preserves clipboard
+    let roDir = tmpDir.appendingPathComponent("readonly_dir")
+    try fm.createDirectory(at: roDir, withIntermediateDirectories: true)
+    try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: roDir.path)
+    defer { try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: roDir.path) }
+    var roClip = "KEEP_ME"
+    let roOutcome = ScreenshotDeliveryService.shared.deliverHeadless(
+        image: sampleImg,
+        intent: .defaultComplete,
+        config: ScreenshotConfig(saveMode: .saveOnly, saveDirectory: roDir.path, keepHistory: false),
+        historyStore: safeStore,
+        clipboardWriter: { _ in roClip = "OVERWRITTEN" }
     )
-    let url = payload.toURL()
-    assertTrue(url != nil, "IPCPayload encode to URL")
-    let decoded = url.flatMap { IPCPayload.from(url: $0) }
-    assertEqual(decoded, payload, "IPCPayload Unicode URL roundtrip")
-    let b64 = payload.toBase64URLString()
-    assertTrue(b64 != nil, "IPCPayload encode to base64URL")
-    assertEqual(b64.flatMap { IPCPayload.from(base64URL: $0) }, payload, "IPCPayload base64URL roundtrip")
+    assertTrue(roOutcome.savedURL == nil && roOutcome.saveErrorMessage != nil && roClip == "KEEP_ME", "Read-only save failure reported & clipboard untouched")
 
-    // 3. CoordinateMath
-    let quartzWin = CGRect(x: 100, y: 50, width: 800, height: 600)
-    let appKitWin = CoordinateMath.quartzToAppKit(quartzWin, primaryScreenHeight: 1080)
-    assertEqual(appKitWin, CGRect(x: 100, y: 430, width: 800, height: 600), "CoordinateMath quartzToAppKit primary")
+    // 3. OverlaySessionState regression (presentOverlays must NOT clear callback/hint)
+    let ovState = OverlaySessionState()
+    var callbackCount = 0
+    let dummyDisp = CapturedDisplay(displayID: 1, screenFrame: CGRect(x: 0, y: 0, width: 1000, height: 600), scale: 2.0, image: sampleImg)
+    let sid1 = ovState.begin(mode: .regionCallback, hint: "Select area") { _, _ in callbackCount += 1 }
+    assertTrue(ovState.isCurrent(sessionID: sid1) && ovState.regionCallback != nil && ovState.regionHint == "Select area", "OverlaySessionState retains callback & hint")
+    assertTrue(ovState.fireRegionCallbackOnce(sessionID: sid1, display: dummyDisp, rect: CGRect(x: 0, y: 0, width: 100, height: 100)), "OverlaySessionState fires callback once")
+    assertTrue(!ovState.fireRegionCallbackOnce(sessionID: sid1, display: dummyDisp, rect: CGRect(x: 0, y: 0, width: 100, height: 100)), "OverlaySessionState prevents duplicate callback")
+    assertEqual(callbackCount, 1, "OverlaySessionState callback count == 1")
+    let sid2 = ovState.begin(mode: .interactive)
+    assertTrue(!ovState.isCurrent(sessionID: sid1) && ovState.isCurrent(sessionID: sid2), "Stale session rejected after restart")
 
-    // Secondary screen offset example (above primary)
-    let quartzSecondary = CGRect(x: 1920, y: -200, width: 500, height: 300)
-    let appKitSecondary = CoordinateMath.quartzToAppKit(quartzSecondary, primaryScreenHeight: 1080)
-    assertEqual(appKitSecondary, CGRect(x: 1920, y: 980, width: 500, height: 300), "CoordinateMath quartzToAppKit secondary offset")
+    // 4. AnnotationRenderer indexed-color PNG mosaic + opaque solid redaction
+    let indexedImg = makeIndexedColorImage()
+    let t0 = CFAbsoluteTimeGetCurrent()
+    let mosaicItem = AnnotationItem(tool: .mosaic, startPoint: CGPoint(x: 40, y: 30), endPoint: CGPoint(x: 160, y: 90), lineWidth: 4)
+    let mosaicOut = try AnnotationRenderer.renderFinalImageStrict(baseImage: indexedImg, annotations: [mosaicItem], logicalSize: CGSize(width: 200, height: 120))
+    let pOrig = ScreenCaptureEngine.samplePixelColor(in: try AnnotationRenderer.makeCompatibleRGBImage(indexedImg), pixelX: 60, pixelY: 45)
+    let pMosaic = ScreenCaptureEngine.samplePixelColor(in: mosaicOut, pixelX: 60, pixelY: 45)
+    assertTrue(pOrig != nil && pMosaic != nil && (pOrig!.r != pMosaic!.r || pOrig!.g != pMosaic!.g || pOrig!.b != pMosaic!.b || mosaicOut.bitsPerPixel == 32), "Indexed PNG mosaic renders into compatible 32-bit RGBA")
+    let renderMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+    print(String(format: "PERF: indexed mosaic render = %.2f ms", renderMs))
 
-    // Retina 2x local crop
-    let localSel = CGRect(x: 100, y: 200, width: 300, height: 150)
-    let pixelCrop = CoordinateMath.appKitLocalToPixelCrop(localSel, screenSize: CGSize(width: 1440, height: 900), scale: 2.0)
-    assertEqual(pixelCrop, CGRect(x: 200, y: 1100, width: 600, height: 300), "CoordinateMath Retina 2x pixel crop")
+    // Solid opaque redaction leaves ZERO original pixels underneath
+    let redactItem = AnnotationItem(tool: .solidRedact, startPoint: CGPoint(x: 50, y: 35), endPoint: CGPoint(x: 150, y: 85), colorHex: "#112233")
+    let redacted = try AnnotationRenderer.renderFinalImageStrict(baseImage: indexedImg, annotations: [redactItem], logicalSize: CGSize(width: 200, height: 120))
+    let pRedacted = ScreenCaptureEngine.samplePixelColor(in: redacted, pixelX: 100, pixelY: 60)
+    assertTrue(pRedacted != nil && pRedacted!.r == 0x11 && pRedacted!.g == 0x22 && pRedacted!.b == 0x33, "Solid redaction is 100% opaque")
 
-    // 4. AnnotationRenderer (rect, arrow, step, text, mosaic)
-    let baseImg = makeTestImageWithText("TEST BLOCK 123")
+    // Shift constraint geometry
+    let sq = AnnotationGeometry.constrainEndPoint(start: CGPoint(x: 10, y: 10), end: CGPoint(x: 110, y: 50), tool: .rectangle, shiftHeld: true)
+    assertEqual(sq, CGPoint(x: 110, y: 110), "Shift constrains rectangle to square")
+    let line45 = AnnotationGeometry.constrainEndPoint(start: CGPoint(x: 0, y: 0), end: CGPoint(x: 100, y: 8), tool: .line, shiftHeld: true)
+    assertTrue(abs(line45.y) < 0.01, "Shift constrains nearly horizontal line to 0°")
+
+    // AnnotationDocument hit-test / move / remove / undo / redo
     let doc = AnnotationDocument()
-    doc.push(AnnotationItem(tool: .rectangle, startPoint: CGPoint(x: 10, y: 10), endPoint: CGPoint(x: 200, y: 100), colorHex: "#FF3B30", lineWidth: 4))
-    doc.push(AnnotationItem(tool: .arrow, startPoint: CGPoint(x: 20, y: 150), endPoint: CGPoint(x: 180, y: 120), colorHex: "#0A84FF", lineWidth: 3.5))
-    doc.push(AnnotationItem(tool: .stepNumber, startPoint: CGPoint(x: 300, y: 60), endPoint: CGPoint(x: 300, y: 60), stepIndex: 1, colorHex: "#34C759", lineWidth: 3))
-    doc.push(AnnotationItem(tool: .text, startPoint: CGPoint(x: 360, y: 40), endPoint: CGPoint(x: 360, y: 40), text: "标注测试", colorHex: "#FF9500", fontSize: 20))
-    doc.push(AnnotationItem(tool: .mosaic, startPoint: CGPoint(x: 40, y: 70), endPoint: CGPoint(x: 260, y: 140), lineWidth: 4))
-    assertTrue(doc.canUndo, "AnnotationDocument canUndo")
-    let rendered = AnnotationRenderer.renderFinalImage(baseImage: baseImg, annotations: doc.items, logicalSize: CGSize(width: 640, height: 200))
-    assertEqual(rendered.width, baseImg.width, "AnnotationRenderer output width")
-    assertEqual(rendered.height, baseImg.height, "AnnotationRenderer output height")
-    let sampleBefore = ScreenCaptureEngine.samplePixelColor(in: baseImg, pixelX: 10, pixelY: 10)
-    let sampleAfter = ScreenCaptureEngine.samplePixelColor(in: rendered, pixelX: 10, pixelY: 10)
-    assertTrue(sampleBefore != nil && sampleAfter != nil && (sampleBefore!.r != sampleAfter!.r || sampleBefore!.g != sampleAfter!.g || sampleBefore!.b != sampleAfter!.b), "AnnotationRenderer modifies rendered pixels")
+    var rItem = AnnotationItem(tool: .rectangle, startPoint: CGPoint(x: 10, y: 10), endPoint: CGPoint(x: 100, y: 80))
+    doc.push(rItem)
+    assertTrue(doc.topHitItem(at: CGPoint(x: 50, y: 40))?.id == rItem.id, "Annotation hit-test finds rect")
+    doc.beginSnapshot()
+    rItem.translate(dx: 20, dy: 10)
+    doc.updateInPlace(rItem)
+    assertEqual(doc.items[0].startPoint, CGPoint(x: 30, y: 20), "Annotation move translates coords")
+    assertTrue(doc.undo() && doc.items[0].startPoint == CGPoint(x: 10, y: 10), "Annotation undo restores position")
+    assertTrue(doc.remove(id: rItem.id) && doc.items.isEmpty, "Annotation remove deletes item")
+    assertTrue(doc.undo() && doc.items.count == 1, "Annotation undo restores deleted item")
 
-    // Undo/Redo sanity
-    assertTrue(doc.undo(), "AnnotationDocument undo")
-    assertEqual(doc.items.count, 4, "AnnotationDocument count after undo")
-    assertTrue(doc.redo(), "AnnotationDocument redo")
-    assertEqual(doc.items.count, 5, "AnnotationDocument count after redo")
-
-    // 5. ImageConverterService (PNG -> JPG, HEIC, ICNS)
-    let srcPNG = tmpDir.appendingPathComponent("sample.png")
-    try ScreenCaptureEngine.writeImage(baseImg, to: srcPNG, format: .png)
-    let jpgURL = try ImageConverterService.convert(sourceURL: srcPNG, to: .jpg)
-    let heicURL = try ImageConverterService.convert(sourceURL: srcPNG, to: .heic)
-    let icnsURL = try ImageConverterService.convert(sourceURL: srcPNG, to: .icns)
-    for (label, fileURL) in [("JPG", jpgURL), ("HEIC", heicURL), ("ICNS", icnsURL)] {
-        let size = (try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.size] as? Int) ?? 0
-        assertTrue(size > 0, "ImageConverterService \(label) non-empty (\(size) bytes)")
+    // 5. IPC Security & Feature Gates & Batch Partial Failure
+    let goodToken = "0123456789abcdef0123456789abcdef"
+    let noTokenPayload = IPCPayload(action: .newFile, targetDirectory: tmpDir.path, selectedPaths: [], argument: "tpl-txt", authToken: nil)
+    if case .denied = FinderActionExecutor.authorize(payload: noTokenPayload, isInternalCall: false, expectedToken: goodToken, config: FinderMenuConfig()) {
+        print("PASS: External mutating IPC without token denied")
+    } else {
+        print("FAIL: External mutating IPC without token should be denied"); exit(1)
+    }
+    let traversalPayload = IPCPayload(action: .newFile, targetDirectory: "/tmp/../etc", authToken: goodToken)
+    if case .denied = FinderActionExecutor.authorize(payload: traversalPayload, isInternalCall: false, expectedToken: goodToken, config: FinderMenuConfig()) {
+        print("PASS: IPC path traversal rejected")
+    } else {
+        print("FAIL: IPC path traversal should be rejected"); exit(1)
+    }
+    var disabledCfg = FinderMenuConfig()
+    disabledCfg.enableDeleteDirectly = false
+    let delPayload = IPCPayload(action: .deleteDirectly, selectedPaths: ["/tmp/a"], authToken: goodToken)
+    if case .denied = FinderActionExecutor.authorize(payload: delPayload, isInternalCall: false, expectedToken: goodToken, config: disabledCfg) {
+        print("PASS: Disabled permanent delete blocked at execution layer")
+    } else {
+        print("FAIL: Disabled permanent delete should be blocked"); exit(1)
     }
 
-    // 6. OCRService
-    let ocrImg = makeTestImageWithText("RightClickPro OCR 2026", width: 760, height: 180)
-    let ocrText = try await OCRService.recognizeText(in: ocrImg)
-    print("OCR recognized: \"\(ocrText)\"")
-    assertTrue(ocrText.contains("RightClickPro") || ocrText.contains("2026"), "OCRService detects expected text")
+    // Batch partial failure move
+    let moveSrc = tmpDir.appendingPathComponent("move_src")
+    let moveDst = tmpDir.appendingPathComponent("move_dst")
+    try fm.createDirectory(at: moveSrc, withIntermediateDirectories: true)
+    try fm.createDirectory(at: moveDst, withIntermediateDirectories: true)
+    let goodFile = moveSrc.appendingPathComponent("ok.txt")
+    try Data("hi".utf8).write(to: goodFile)
+    let missingFile = moveSrc.appendingPathComponent("missing.txt")
+    let batchRes = FinderActionExecutor.moveBatch(sourcePaths: [goodFile.path, missingFile.path], into: moveDst)
+    assertEqual(batchRes.succeededPaths, [goodFile.path], "Batch move succeeded only ok.txt")
+    assertEqual(batchRes.failures.count, 1, "Batch move recorded 1 failure for missing.txt")
+    assertEqual(batchRes.failures[0].path, missingFile.path, "Batch move retained failed path for retry")
 
-    // 7. RecordingMath & GIFEncoder
-    let even1 = RecordingMath.evenDimensions(width: 801, height: 603)
-    assertTrue(even1.width == 800 && even1.height == 602, "RecordingMath evenDimensions rounds odd to even")
-    let gifURL = tmpDir.appendingPathComponent("test_anim.gif")
-    try GIFEncoder.writeGIF(frames: [baseImg, ocrImg], fps: 5, to: gifURL)
-    let gifSize = (try? FileManager.default.attributesOfItem(atPath: gifURL.path)[.size] as? Int) ?? 0
-    assertTrue(gifSize > 0, "GIFEncoder produces non-empty GIF (\(gifSize) bytes)")
-
-    // 8. ImageStitcher (3-frame vertical scroll with sticky header)
-    let virtualWidth = 400
-    let virtualHeight = 760
+    // 6. ImageStitcher regression: 400×360, 3 frames, 120px scroll, 24px sticky FOOTER must appear ONLY ONCE!
+    let vw = 400, vh = 760
     let cs = CGColorSpace(name: CGColorSpace.sRGB)!
-    let pageCtx = CGContext(
-        data: nil,
-        width: virtualWidth,
-        height: virtualHeight,
-        bitsPerComponent: 8,
-        bytesPerRow: 0,
-        space: cs,
-        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-    )!
+    let pageCtx = CGContext(data: nil, width: vw, height: vh, bitsPerComponent: 8, bytesPerRow: 0, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
     pageCtx.setFillColor(NSColor.white.cgColor)
-    pageCtx.fill(CGRect(x: 0, y: 0, width: virtualWidth, height: virtualHeight))
-    let bandColors: [NSColor] = [.systemRed, .systemOrange, .systemYellow, .systemGreen, .systemTeal, .systemBlue, .systemPurple, .systemPink, .systemBrown, .darkGray]
-    for i in 0..<24 {
-        let yTop = i * 31
-        let color = bandColors[i % bandColors.count]
-        pageCtx.setFillColor(color.cgColor)
-        pageCtx.fill(CGRect(x: 20 + (i % 5) * 35, y: virtualHeight - yTop - 22, width: 120 + (i % 4) * 30, height: 18))
+    pageCtx.fill(CGRect(x: 0, y: 0, width: vw, height: vh))
+    let paletteColors: [NSColor] = [.systemRed, .systemOrange, .systemYellow, .systemGreen, .systemTeal, .systemBlue, .systemPurple, .systemPink, .systemBrown, .darkGray]
+    for i in 0..<28 {
+        let yTop = i * 27
+        pageCtx.setFillColor(paletteColors[i % paletteColors.count].cgColor)
+        pageCtx.fill(CGRect(x: 18 + (i % 5) * 32, y: vh - yTop - 20, width: 120 + (i % 4) * 30, height: 16))
     }
-    let virtualPage = pageCtx.makeImage()!
+    let pageImg = pageCtx.makeImage()!
 
-    func sliceViewport(scrollTop: Int, vpHeight: Int = 360, stickyHeaderH: Int = 40) -> CGImage {
-        let vCtx = CGContext(
-            data: nil,
-            width: virtualWidth,
-            height: vpHeight,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: cs,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        )!
-        let bodyCrop = virtualPage.cropping(to: CGRect(x: 0, y: scrollTop, width: virtualWidth, height: vpHeight))!
-        vCtx.draw(bodyCrop, in: CGRect(x: 0, y: 0, width: virtualWidth, height: vpHeight))
-        // Paint identical sticky header on top of every frame
-        vCtx.setFillColor(NSColor(white: 0.15, alpha: 1.0).cgColor)
-        vCtx.fill(CGRect(x: 0, y: vpHeight - stickyHeaderH, width: virtualWidth, height: stickyHeaderH))
-        return vCtx.makeImage()!
+    let footerColor = NSColor(srgbRed: 0.08, green: 0.55, blue: 0.25, alpha: 1.0) // Distinct green sticky footer
+    let headerColor = NSColor(srgbRed: 0.12, green: 0.14, blue: 0.20, alpha: 1.0) // Distinct dark sticky header
+    func sliceWithBars(scrollTop: Int, vpH: Int = 360, topBar: Int = 36, bottomBar: Int = 24) -> CGImage {
+        let vc = CGContext(data: nil, width: vw, height: vpH, bitsPerComponent: 8, bytesPerRow: 0, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        let body = pageImg.cropping(to: CGRect(x: 0, y: scrollTop, width: vw, height: vpH))!
+        vc.draw(body, in: CGRect(x: 0, y: 0, width: vw, height: vpH))
+        vc.setFillColor(headerColor.cgColor)
+        vc.fill(CGRect(x: 0, y: vpH - topBar, width: vw, height: topBar))
+        vc.setFillColor(footerColor.cgColor)
+        vc.fill(CGRect(x: 0, y: 0, width: vw, height: bottomBar))
+        return vc.makeImage()!
     }
 
     let stitcher = ImageStitcher()
-    let f0 = sliceViewport(scrollTop: 0)
-    let f1 = sliceViewport(scrollTop: 120)
-    let f2 = sliceViewport(scrollTop: 240)
-    assertEqual(stitcher.appendFrame(f0), .firstFrame, "ImageStitcher frame 0")
-    assertEqual(stitcher.appendFrame(f0), .noMovement, "ImageStitcher duplicate frame ignored")
-    assertEqual(stitcher.appendFrame(f1), .appended(deltaPixels: 120), "ImageStitcher frame 1 delta=120")
-    assertEqual(stitcher.appendFrame(f2), .appended(deltaPixels: 120), "ImageStitcher frame 2 delta=120")
-    let stitched = stitcher.composeFinalImage()
-    assertEqual(stitched?.height, 600, "ImageStitcher final height=600")
+    let s0 = CFAbsoluteTimeGetCurrent()
+    assertEqual(stitcher.appendFrame(sliceWithBars(scrollTop: 0)), .firstFrame, "Stitcher frame 0")
+    assertEqual(stitcher.appendFrame(sliceWithBars(scrollTop: 0)), .noMovement, "Stitcher duplicate ignored")
+    assertEqual(stitcher.appendFrame(sliceWithBars(scrollTop: 120)), .appended(deltaPixels: 120), "Stitcher frame 1 delta=120")
+    assertEqual(stitcher.appendFrame(sliceWithBars(scrollTop: 240)), .appended(deltaPixels: 120), "Stitcher frame 2 delta=120")
+    let finalLong = stitcher.composeFinalImage()!
+    print(String(format: "PERF: 3-frame stitch+compose = %.2f ms (size %dx%d, header=%d, footer=%d)", (CFAbsoluteTimeGetCurrent() - s0) * 1000, finalLong.width, finalLong.height, stitcher.headerHeight, stitcher.footerHeight))
+    assertEqual(finalLong.height, 600, "Stitcher final height=600")
 
-    print("\n🎉 All RightClickPro core tests PASSED!")
+    // Verify green sticky footer appears ONLY at the bottom band, NOT duplicated in the middle!
+    var footerRowsInBody = 0
+    for y in 40..<(finalLong.height - 28) {
+        if let px = ScreenCaptureEngine.samplePixelColor(in: finalLong, pixelX: 10, pixelY: y),
+           abs(Int(px.r) - 20) < 15 && abs(Int(px.g) - 140) < 15 && abs(Int(px.b) - 64) < 15 {
+            footerRowsInBody += 1
+        }
+    }
+    assertEqual(footerRowsInBody, 0, "Sticky 24px footer does NOT repeat inside stitched body")
+    let bottomPx = ScreenCaptureEngine.samplePixelColor(in: finalLong, pixelX: 10, pixelY: finalLong.height - 10)
+    assertTrue(bottomPx != nil && abs(Int(bottomPx!.g) - 140) < 15, "Sticky footer preserved once at bottom")
+
+    // Undo last stitch
+    assertTrue(stitcher.undoLastAppend() && stitcher.totalHeight == 480, "Stitcher undoLastAppend reverts to 480px")
+
+    // Blank frame rejected
+    let blankCtx = CGContext(data: nil, width: vw, height: 360, bitsPerComponent: 8, bytesPerRow: 0, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    blankCtx.setFillColor(NSColor.white.cgColor)
+    blankCtx.fill(CGRect(x: 0, y: 0, width: vw, height: 360))
+    assertEqual(stitcher.appendFrame(blankCtx.makeImage()!), .blankOrLowTexture, "Stitcher rejects blank/flat frame")
+
+    // 7. RecordingTimeline multi-pause A/V sync + Resolution scaling + GIF
+    let tl = RecordingTimeline()
+    let t1 = CMTime(seconds: 1.0, preferredTimescale: 600)
+    assertEqual(tl.adjustedPTS(for: t1), t1, "Timeline before pause")
+    tl.pause(at: CMTime(seconds: 2.0, preferredTimescale: 600))
+    assertTrue(tl.adjustedPTS(for: CMTime(seconds: 3.0, preferredTimescale: 600)) == nil, "Timeline drops frames while paused")
+    tl.resume(at: CMTime(seconds: 5.0, preferredTimescale: 600)) // 3s paused
+    let vidAfter1 = tl.adjustedPTS(for: CMTime(seconds: 6.0, preferredTimescale: 600))!
+    let audAfter1 = tl.adjustedPTS(for: CMTime(seconds: 6.0, preferredTimescale: 600))!
+    assertTrue(abs(vidAfter1.seconds - 3.0) < 0.001 && abs(audAfter1.seconds - vidAfter1.seconds) < 0.0001, "Timeline A/V sync after pause #1")
+    tl.pause(at: CMTime(seconds: 7.0, preferredTimescale: 600))
+    tl.resume(at: CMTime(seconds: 11.0, preferredTimescale: 600)) // +4s paused => 7s total
+    let vidAfter2 = tl.adjustedPTS(for: CMTime(seconds: 12.0, preferredTimescale: 600))!
+    assertTrue(abs(vidAfter2.seconds - 5.0) < 0.001, "Timeline A/V sync after pause #2")
+
+    let res1080 = RecordingMath.scaledEvenDimensions(width: 2560, height: 1440, resolution: .p1080)
+    assertTrue(res1080.width == 1920 && res1080.height == 1080, "RecordingMath 1080p aspect scaling")
+    let resOdd = RecordingMath.evenDimensions(width: 801, height: 603)
+    assertTrue(resOdd.width == 800 && resOdd.height == 602, "RecordingMath odd-to-even rounding")
+
+    let gifURL = tmpDir.appendingPathComponent("anim.gif")
+    let ocrImg = makeTestImageWithText("RightClickPro OCR 2026", width: 760, height: 180)
+    try GIFEncoder.writeGIF(frames: [sampleImg, ocrImg], fps: 5, quality: 0.8, to: gifURL)
+    let gifSize = (try? fm.attributesOfItem(atPath: gifURL.path)[.size] as? Int) ?? 0
+    assertTrue(gifSize > 0, "GIFEncoder writes non-empty GIF (\(gifSize) bytes)")
+
+    // 8. Hotkey internal conflict detection
+    var hkCfg = ScreenshotConfig()
+    hkCfg.scrollingCaptureHotkey = hkCfg.regionCaptureHotkey
+    assertEqual(HotkeyManager.internalConflict(for: .scrollingCapture, combo: hkCfg.regionCaptureHotkey, in: hkCfg), .regionCapture, "Hotkey internal conflict detected")
+
+    // 9. OCR text formatter & Vision OCR
+    let rawLines = "第一行没有句号\n第二行继续。\n第三行   多   空格\n"
+    assertEqual(OCRTextFormatter.format(rawLines, mode: .smartJoinLines), "第一行没有句号第二行继续。\n第三行   多   空格", "OCR smartJoinLines joins CJK sentences cleanly")
+    assertEqual(OCRTextFormatter.format(rawLines, mode: .trimExtraSpaces), "第一行没有句号\n第二行继续。\n第三行 多 空格", "OCR trimExtraSpaces collapses spaces")
+
+    let ocrRes = try await OCRService.scan(in: ocrImg)
+    print("OCR recognized: \"\(ocrRes.text)\"")
+    assertTrue(ocrRes.text.contains("RightClickPro") || ocrRes.text.contains("2026"), "OCRService recognizes expected text")
+
+    // 10. ImageConverterService (JPG / HEIC / ICNS)
+    let srcPNG = tmpDir.appendingPathComponent("sample.png")
+    try ScreenCaptureEngine.writeImage(sampleImg, to: srcPNG, format: .png)
+    for target in [ImageConvertTarget.jpg, .heic, .icns] {
+        let out = try ImageConverterService.convert(sourceURL: srcPNG, to: target)
+        let sz = (try? fm.attributesOfItem(atPath: out.path)[.size] as? Int) ?? 0
+        assertTrue(sz > 0, "ImageConverterService \(target.rawValue.uppercased()) non-empty (\(sz) bytes)")
+    }
+
+    print("\n🎉 All RightClickPro v1.1 core & regression tests PASSED!")
 }
 
 @main

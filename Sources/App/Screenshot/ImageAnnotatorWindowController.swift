@@ -39,32 +39,34 @@ public final class ImageAnnotatorWindowController: NSWindowController {
     private let baseImage: CGImage
     private let sourceURL: URL?
     private let toolbar = ScreenshotToolbarView(showSaveAndCancel: true, showPinButton: true, confirmTitle: "复制")
+    private let scrollView = NSScrollView()
     private let canvas: StandaloneAnnotationCanvas
+    private let zoomLabel = NSTextField(labelWithString: "100%")
 
     public init(cgImage: CGImage, sourceURL: URL?) {
-        self.baseImage = cgImage
+        let compatible = (try? AnnotationRenderer.makeCompatibleRGBImage(cgImage)) ?? cgImage
+        self.baseImage = compatible
         self.sourceURL = sourceURL
+        self.canvas = StandaloneAnnotationCanvas(baseImage: compatible)
 
         let screenScale = NSScreen.main?.backingScaleFactor ?? 2.0
-        var displayW = CGFloat(cgImage.width) / screenScale
-        var displayH = CGFloat(cgImage.height) / screenScale
-        let maxW: CGFloat = 1080
-        let maxH: CGFloat = 720
-        let minW: CGFloat = 740
-        let minH: CGFloat = 340
+        var displayW = CGFloat(compatible.width) / screenScale
+        var displayH = CGFloat(compatible.height) / screenScale
+        let maxW: CGFloat = 1120
+        let maxH: CGFloat = 760
+        let minW: CGFloat = 820
+        let minH: CGFloat = 420
         let shrink = min(1.0, min(maxW / max(1, displayW), maxH / max(1, displayH)))
         displayW = max(minW, displayW * shrink)
         displayH = max(minH, displayH * shrink)
 
-        self.canvas = StandaloneAnnotationCanvas(baseImage: cgImage)
-
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: displayW, height: displayH + 62),
+            contentRect: NSRect(x: 0, y: 0, width: displayW, height: displayH + 74),
             styleMask: [.titled, .closable, .resizable, .miniaturizable],
             backing: .buffered,
             defer: false
         )
-        window.title = sourceURL.map { "标注 — \($0.lastPathComponent)" } ?? "图片标注"
+        window.title = sourceURL.map { "标注 — \($0.lastPathComponent)" } ?? "图片标注（原图像素坐标）"
         window.center()
         window.isReleasedWhenClosed = false
         window.backgroundColor = NSColor(white: 0.14, alpha: 1.0)
@@ -73,32 +75,74 @@ public final class ImageAnnotatorWindowController: NSWindowController {
         window.delegate = self
 
         let container = NSView()
-        container.translatesAutoresizingMaskIntoConstraints = false
-
         toolbar.translatesAutoresizingMaskIntoConstraints = false
         toolbar.delegate = self
-        toolbar.selectTool(.rectangle)
-
-        canvas.translatesAutoresizingMaskIntoConstraints = false
+        toolbar.restoreLastPreferences()
+        canvas.activeTool = toolbar.selectedTool
+        canvas.activeColorHex = toolbar.selectedColorHex
+        canvas.activeLineWidth = toolbar.selectedLineWidth
         canvas.onUndoRedoChange = { [weak self] canUndo, canRedo in
             self?.toolbar.updateUndoRedo(canUndo: canUndo, canRedo: canRedo)
         }
 
+        // Zoom controls bar
+        let zoomOutBtn = ClosureButton { [weak self] in self?.adjustZoom(by: -0.25) }
+        zoomOutBtn.isBordered = false
+        zoomOutBtn.title = "−"
+        zoomOutBtn.contentTintColor = .white
+        zoomOutBtn.font = .systemFont(ofSize: 15, weight: .bold)
+
+        zoomLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+        zoomLabel.textColor = .white.withAlphaComponent(0.85)
+        zoomLabel.alignment = .center
+
+        let zoomInBtn = ClosureButton { [weak self] in self?.adjustZoom(by: 0.25) }
+        zoomInBtn.isBordered = false
+        zoomInBtn.title = "+"
+        zoomInBtn.contentTintColor = .white
+        zoomInBtn.font = .systemFont(ofSize: 15, weight: .bold)
+
+        let fitBtn = ClosureButton { [weak self] in self?.resetZoomToFit() }
+        fitBtn.isBordered = false
+        fitBtn.title = "适应窗口"
+        fitBtn.contentTintColor = .white.withAlphaComponent(0.85)
+        fitBtn.font = .systemFont(ofSize: 11)
+
+        let zoomStack = NSStackView(views: [zoomOutBtn, zoomLabel, zoomInBtn, fitBtn])
+        zoomStack.orientation = .horizontal
+        zoomStack.spacing = 8
+        zoomStack.translatesAutoresizingMaskIntoConstraints = false
+
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = true
+        scrollView.autohidesScrollers = true
+        scrollView.backgroundColor = NSColor(white: 0.11, alpha: 1.0)
+        scrollView.drawsBackground = true
+        scrollView.documentView = canvas
+
         container.addSubview(toolbar)
-        container.addSubview(canvas)
+        container.addSubview(scrollView)
+        container.addSubview(zoomStack)
 
         NSLayoutConstraint.activate([
             toolbar.topAnchor.constraint(equalTo: container.topAnchor, constant: 10),
             toolbar.centerXAnchor.constraint(equalTo: container.centerXAnchor),
             toolbar.heightAnchor.constraint(equalToConstant: 42),
 
-            canvas.topAnchor.constraint(equalTo: toolbar.bottomAnchor, constant: 10),
-            canvas.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 12),
-            canvas.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -12),
-            canvas.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -12),
+            scrollView.topAnchor.constraint(equalTo: toolbar.bottomAnchor, constant: 8),
+            scrollView.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 10),
+            scrollView.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -10),
+            scrollView.bottomAnchor.constraint(equalTo: zoomStack.topAnchor, constant: -6),
+
+            zoomStack.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+            zoomStack.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -6),
+            zoomStack.heightAnchor.constraint(equalToConstant: 20),
+            zoomLabel.widthAnchor.constraint(equalToConstant: 46),
         ])
 
         window.contentView = container
+        resetZoomToFit()
     }
 
     @available(*, unavailable)
@@ -106,8 +150,32 @@ public final class ImageAnnotatorWindowController: NSWindowController {
         fatalError("init(coder:) has not been implemented")
     }
 
-    private func renderOutput() -> CGImage {
-        canvas.renderOutput()
+    private func adjustZoom(by delta: CGFloat) {
+        let next = max(0.25, min(4.0, canvas.zoomScale + delta))
+        canvas.zoomScale = next
+        zoomLabel.stringValue = "\(Int((next * 100).rounded()))%"
+    }
+
+    private func resetZoomToFit() {
+        let availW = max(200, (window?.contentView?.bounds.width ?? 820) - 28)
+        let availH = max(200, (window?.contentView?.bounds.height ?? 500) - 96)
+        let fit = min(1.0, min(availW / CGFloat(baseImage.width), availH / CGFloat(baseImage.height)))
+        canvas.zoomScale = max(0.15, fit)
+        zoomLabel.stringValue = "\(Int((canvas.zoomScale * 100).rounded()))%"
+    }
+
+    private func renderOutputStrict() -> CGImage? {
+        do {
+            return try canvas.renderOutputStrict()
+        } catch {
+            let alert = NSAlert()
+            alert.alertStyle = .critical
+            alert.messageText = "标注合成失败"
+            alert.informativeText = error.localizedDescription
+            alert.addButton(withTitle: "知道了")
+            alert.runModal()
+            return nil
+        }
     }
 }
 
@@ -124,10 +192,12 @@ extension ImageAnnotatorWindowController: ScreenshotToolbarDelegate {
 
     public func toolbar(_ toolbar: ScreenshotToolbarView, didSelectColor hex: String) {
         canvas.activeColorHex = hex
+        canvas.applyColorToSelected(hex)
     }
 
     public func toolbar(_ toolbar: ScreenshotToolbarView, didSelectLineWidth width: CGFloat) {
         canvas.activeLineWidth = width
+        canvas.applyLineWidthToSelected(width)
     }
 
     public func toolbarDidUndo(_ toolbar: ScreenshotToolbarView) {
@@ -139,34 +209,18 @@ extension ImageAnnotatorWindowController: ScreenshotToolbarDelegate {
     }
 
     public func toolbarDidTriggerOCR(_ toolbar: ScreenshotToolbarView) {
-        OCRResultWindowController.present(cgImage: renderOutput())
+        guard let img = renderOutputStrict() else { return }
+        OCRResultWindowController.present(cgImage: img)
     }
 
     public func toolbarDidTriggerPin(_ toolbar: ScreenshotToolbarView) {
-        PinWindowManager.shared.pin(cgImage: renderOutput())
+        guard let img = renderOutputStrict() else { return }
+        PinWindowManager.shared.pin(cgImage: img)
     }
 
     public func toolbarDidTriggerSave(_ toolbar: ScreenshotToolbarView) {
-        let img = renderOutput()
-        let panel = NSSavePanel()
-        if let src = sourceURL {
-            panel.directoryURL = src.deletingLastPathComponent()
-            panel.nameFieldStringValue = src.deletingPathExtension().lastPathComponent + "_annotated.png"
-        } else {
-            let config = AppConfigStore.load().screenshot
-            let defaultDir = URL(fileURLWithPath: AppConfigStore.expandTilde(config.saveDirectory))
-            panel.directoryURL = defaultDir
-            panel.nameFieldStringValue = ScreenCaptureEngine.uniqueScreenshotURL(in: defaultDir, format: .png).lastPathComponent
-        }
-        if panel.runModal() == .OK, let url = panel.url {
-            let fmt: ScreenshotFormat = (url.pathExtension.lowercased() == "jpg" || url.pathExtension.lowercased() == "jpeg") ? .jpg : .png
-            do {
-                try ScreenCaptureEngine.writeImage(img, to: url, format: fmt)
-                ToastHUD.show("已保存：\(url.lastPathComponent)")
-            } catch {
-                ToastHUD.show("保存失败：\(error.localizedDescription)")
-            }
-        }
+        guard let img = renderOutputStrict() else { return }
+        ScreenshotDeliveryService.shared.deliver(image: img, intent: .explicitSaveAs)
     }
 
     public func toolbarDidCancel(_ toolbar: ScreenshotToolbarView) {
@@ -174,10 +228,13 @@ extension ImageAnnotatorWindowController: ScreenshotToolbarDelegate {
     }
 
     public func toolbarDidConfirm(_ toolbar: ScreenshotToolbarView) {
-        ScreenCaptureEngine.copyImageToPasteboard(renderOutput())
+        guard let img = renderOutputStrict() else { return }
+        ScreenCaptureEngine.copyImageToPasteboard(img)
         ToastHUD.show("已复制标注图片")
     }
 }
+
+// MARK: - Original-Pixel Coordinate Canvas
 
 private final class StandaloneAnnotationCanvas: NSView {
     let baseImage: CGImage
@@ -185,16 +242,29 @@ private final class StandaloneAnnotationCanvas: NSView {
 
     var activeTool: AnnotationTool = .rectangle
     var activeColorHex: String = "#FF3B30"
-    var activeLineWidth: CGFloat = 3.0
+    var activeLineWidth: CGFloat = 3.5
     var onUndoRedoChange: ((Bool, Bool) -> Void)?
 
+    var zoomScale: CGFloat = 1.0 {
+        didSet {
+            let newW = max(1, (CGFloat(baseImage.width) * zoomScale).rounded())
+            let newH = max(1, (CGFloat(baseImage.height) * zoomScale).rounded())
+            setFrameSize(NSSize(width: newW, height: newH))
+            needsDisplay = true
+        }
+    }
+
+    private var selectedID: UUID?
     private var draftItem: AnnotationItem?
+    private var dragStartImagePoint: CGPoint = .zero
+    private var dragOriginalItem: AnnotationItem?
     private var inlineField: NSTextField?
-    private var inlineOrigin: CGPoint = .zero
+    private var inlineOriginPixel: CGPoint = .zero
+    private var editingTextItemID: UUID?
 
     init(baseImage: CGImage) {
         self.baseImage = baseImage
-        super.init(frame: .zero)
+        super.init(frame: NSRect(x: 0, y: 0, width: baseImage.width, height: baseImage.height))
         wantsLayer = true
     }
 
@@ -205,110 +275,175 @@ private final class StandaloneAnnotationCanvas: NSView {
 
     override var acceptsFirstResponder: Bool { true }
 
-    private func imageDisplayRect() -> CGRect {
-        let imgW = CGFloat(baseImage.width)
-        let imgH = CGFloat(baseImage.height)
-        guard imgW > 0, imgH > 0, bounds.width > 0, bounds.height > 0 else { return bounds }
-        let ratio = min(bounds.width / imgW, bounds.height / imgH)
-        let drawW = imgW * ratio
-        let drawH = imgH * ratio
-        return CGRect(
-            x: (bounds.width - drawW) / 2.0,
-            y: (bounds.height - drawH) / 2.0,
-            width: drawW,
-            height: drawH
+    /// Converts a view-local AppKit point (origin bottom-left) into ORIGINAL image top-left pixel coordinates.
+    private func toImagePixel(_ viewPoint: CGPoint) -> CGPoint {
+        let s = max(0.01, zoomScale)
+        return CGPoint(
+            x: viewPoint.x / s,
+            y: CGFloat(baseImage.height) - (viewPoint.y / s)
         )
     }
 
-    private func toTopLeftPoint(_ viewPoint: CGPoint, in drawRect: CGRect) -> CGPoint {
-        CGPoint(x: viewPoint.x - drawRect.minX, y: drawRect.maxY - viewPoint.y)
+    private func fromImagePixelToView(_ pixelPoint: CGPoint) -> CGPoint {
+        CGPoint(
+            x: pixelPoint.x * zoomScale,
+            y: (CGFloat(baseImage.height) - pixelPoint.y) * zoomScale
+        )
     }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        ctx.setFillColor(NSColor(white: 0.11, alpha: 1.0).cgColor)
-        ctx.fill(bounds)
+        ctx.draw(baseImage, in: bounds)
 
-        let drawRect = imageDisplayRect()
-        ctx.draw(baseImage, in: drawRect)
-
+        let imageSize = CGSize(width: baseImage.width, height: baseImage.height)
         ctx.saveGState()
-        ctx.clip(to: drawRect)
-        ctx.translateBy(x: drawRect.minX, y: drawRect.maxY)
-        ctx.scaleBy(x: 1, y: -1)
+        ctx.translateBy(x: 0, y: bounds.height)
+        ctx.scaleBy(x: zoomScale, y: -zoomScale)
         var items = document.items
         if let draft = draftItem {
             items.append(draft)
         }
-        AnnotationRenderer.draw(items, in: ctx, baseImage: baseImage, canvasSize: drawRect.size)
+        AnnotationRenderer.draw(items, in: ctx, baseImage: baseImage, canvasSize: imageSize, selectedID: selectedID)
         ctx.restoreGState()
     }
 
     override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
         commitInlineText()
-        let pt = convert(event.locationInWindow, from: nil)
-        let drawRect = imageDisplayRect()
-        guard drawRect.contains(pt) else { return }
-        let local = toTopLeftPoint(pt, in: drawRect)
+        let viewPt = convert(event.locationInWindow, from: nil)
+        let imgPt = toImagePixel(viewPt)
+        let strokeScale = max(1.0, CGFloat(baseImage.width) / 720.0)
+        let effectiveWidth = activeLineWidth * strokeScale
 
+        if activeTool == .select {
+            if let hit = document.topHitItem(at: imgPt, tolerance: 12 / max(0.25, zoomScale)) {
+                selectedID = hit.id
+                if event.clickCount == 2 && hit.tool == .text {
+                    editingTextItemID = hit.id
+                    inlineOriginPixel = hit.startPoint
+                    showInlineTextField(atPixel: hit.startPoint, initialText: hit.text, colorHex: hit.colorHex, fontSize: hit.fontSize)
+                } else {
+                    dragStartImagePoint = imgPt
+                    dragOriginalItem = hit
+                    document.beginSnapshot()
+                }
+            } else {
+                selectedID = nil
+            }
+            needsDisplay = true
+            return
+        }
+
+        selectedID = nil
         switch activeTool {
-        case .select:
-            break
         case .stepNumber:
             let item = AnnotationItem(
                 tool: .stepNumber,
-                startPoint: local,
-                endPoint: local,
+                startPoint: imgPt,
+                endPoint: imgPt,
                 stepIndex: document.nextStepNumber,
                 colorHex: activeColorHex,
-                lineWidth: activeLineWidth
+                lineWidth: effectiveWidth
             )
             document.push(item)
             onUndoRedoChange?(document.canUndo, document.canRedo)
             needsDisplay = true
+
         case .text:
-            inlineOrigin = local
-            let field = NSTextField(frame: NSRect(x: pt.x, y: pt.y - 26, width: 210, height: 28))
-            field.font = .systemFont(ofSize: max(15, activeLineWidth * 5), weight: .semibold)
-            field.textColor = AnnotationPalette.nsColor(hex: activeColorHex)
-            field.backgroundColor = NSColor.black.withAlphaComponent(0.35)
-            field.isBordered = true
-            field.placeholderString = "输入文字，回车确认"
-            field.target = self
-            field.action = #selector(submitInlineText)
-            addSubview(field)
-            window?.makeFirstResponder(field)
-            inlineField = field
+            editingTextItemID = nil
+            inlineOriginPixel = imgPt
+            showInlineTextField(atPixel: imgPt, initialText: "", colorHex: activeColorHex, fontSize: max(18, effectiveWidth * 5))
+
         default:
             draftItem = AnnotationItem(
                 tool: activeTool,
-                startPoint: local,
-                endPoint: local,
-                points: (activeTool == .freehand || activeTool == .highlighter) ? [local] : [],
+                startPoint: imgPt,
+                endPoint: imgPt,
+                points: (activeTool == .freehand || activeTool == .highlighter) ? [imgPt] : [],
                 colorHex: activeColorHex,
-                lineWidth: activeLineWidth
+                lineWidth: effectiveWidth
             )
         }
     }
 
     override func mouseDragged(with event: NSEvent) {
+        let viewPt = convert(event.locationInWindow, from: nil)
+        let imgPt = toImagePixel(viewPt)
+
+        if activeTool == .select, var orig = dragOriginalItem {
+            let dx = imgPt.x - dragStartImagePoint.x
+            let dy = imgPt.y - dragStartImagePoint.y
+            orig.translate(dx: dx, dy: dy)
+            document.updateInPlace(orig)
+            needsDisplay = true
+            return
+        }
+
         guard var draft = draftItem else { return }
-        let pt = convert(event.locationInWindow, from: nil)
-        let local = toTopLeftPoint(pt, in: imageDisplayRect())
-        draft.endPoint = local
+        let constrained = AnnotationGeometry.constrainEndPoint(
+            start: draft.startPoint,
+            end: imgPt,
+            tool: draft.tool,
+            shiftHeld: event.modifierFlags.contains(.shift)
+        )
+        draft.endPoint = constrained
         if draft.tool == .freehand || draft.tool == .highlighter {
-            draft.points.append(local)
+            draft.points.append(imgPt)
         }
         draftItem = draft
         needsDisplay = true
     }
 
     override func mouseUp(with event: NSEvent) {
+        if dragOriginalItem != nil {
+            dragOriginalItem = nil
+            onUndoRedoChange?(document.canUndo, document.canRedo)
+            return
+        }
         guard let draft = draftItem else { return }
         draftItem = nil
         document.push(draft)
         onUndoRedoChange?(document.canUndo, document.canRedo)
         needsDisplay = true
+    }
+
+    override func keyDown(with event: NSEvent) {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
+
+        if (event.keyCode == 51 || event.keyCode == 117), let sid = selectedID { // Delete / Forward delete
+            if document.remove(id: sid) {
+                selectedID = nil
+                onUndoRedoChange?(document.canUndo, document.canRedo)
+                needsDisplay = true
+            }
+            return
+        }
+        if flags.contains(.command) && chars == "z" {
+            if flags.contains(.shift) {
+                redo()
+            } else {
+                undo()
+            }
+            return
+        }
+        super.keyDown(with: event)
+    }
+
+    private func showInlineTextField(atPixel px: CGPoint, initialText: String, colorHex: String, fontSize: CGFloat) {
+        let pt = fromImagePixelToView(px)
+        let field = NSTextField(frame: NSRect(x: pt.x, y: pt.y - 28, width: 220, height: 30))
+        field.stringValue = initialText
+        field.font = .systemFont(ofSize: max(14, fontSize * zoomScale), weight: .semibold)
+        field.textColor = AnnotationPalette.nsColor(hex: colorHex)
+        field.backgroundColor = NSColor.black.withAlphaComponent(0.35)
+        field.isBordered = true
+        field.placeholderString = "输入文字，回车确认"
+        field.target = self
+        field.action = #selector(submitInlineText)
+        addSubview(field)
+        window?.makeFirstResponder(field)
+        inlineField = field
     }
 
     @objc private func submitInlineText() {
@@ -321,20 +456,48 @@ private final class StandaloneAnnotationCanvas: NSView {
         let text = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         field.removeFromSuperview()
         inlineField = nil
-        if !text.isEmpty {
+        let editID = editingTextItemID
+        editingTextItemID = nil
+
+        guard !text.isEmpty else { return }
+        if let id = editID, var existing = document.items.first(where: { $0.id == id }) {
+            existing.text = text
+            document.replace(existing)
+        } else {
+            let strokeScale = max(1.0, CGFloat(baseImage.width) / 720.0)
             let item = AnnotationItem(
                 tool: .text,
-                startPoint: inlineOrigin,
-                endPoint: inlineOrigin,
+                startPoint: inlineOriginPixel,
+                endPoint: inlineOriginPixel,
                 text: text,
                 colorHex: activeColorHex,
-                lineWidth: activeLineWidth,
-                fontSize: max(15, activeLineWidth * 5)
+                lineWidth: activeLineWidth * strokeScale,
+                fontSize: max(18, activeLineWidth * strokeScale * 5)
             )
             document.push(item)
-            onUndoRedoChange?(document.canUndo, document.canRedo)
-            needsDisplay = true
         }
+        onUndoRedoChange?(document.canUndo, document.canRedo)
+        needsDisplay = true
+    }
+
+    func applyColorToSelected(_ hex: String) {
+        guard let sid = selectedID, var item = document.items.first(where: { $0.id == sid }) else { return }
+        item.colorHex = hex
+        document.replace(item)
+        onUndoRedoChange?(document.canUndo, document.canRedo)
+        needsDisplay = true
+    }
+
+    func applyLineWidthToSelected(_ width: CGFloat) {
+        guard let sid = selectedID, var item = document.items.first(where: { $0.id == sid }) else { return }
+        let strokeScale = max(1.0, CGFloat(baseImage.width) / 720.0)
+        item.lineWidth = width * strokeScale
+        if item.tool == .text {
+            item.fontSize = max(18, item.lineWidth * 5)
+        }
+        document.replace(item)
+        onUndoRedoChange?(document.canUndo, document.canRedo)
+        needsDisplay = true
     }
 
     func undo() {
@@ -351,13 +514,13 @@ private final class StandaloneAnnotationCanvas: NSView {
         }
     }
 
-    func renderOutput() -> CGImage {
+    func renderOutputStrict() throws -> CGImage {
         commitInlineText()
-        let drawRect = imageDisplayRect()
-        return AnnotationRenderer.renderFinalImage(
+        let imageSize = CGSize(width: baseImage.width, height: baseImage.height)
+        return try AnnotationRenderer.renderFinalImageStrict(
             baseImage: baseImage,
             annotations: document.items,
-            logicalSize: drawRect.size
+            logicalSize: imageSize
         )
     }
 }

@@ -1,4 +1,5 @@
 import AppKit
+import ServiceManagement
 import SwiftUI
 
 public final class PreferencesWindowController: NSWindowController {
@@ -8,12 +9,12 @@ public final class PreferencesWindowController: NSWindowController {
 
     private init() {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 700, height: 520),
-            styleMask: [.titled, .closable, .miniaturizable],
+            contentRect: NSRect(x: 0, y: 0, width: 740, height: 560),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
-        window.title = "RightClickPro 偏好设置"
+        window.title = "RightClickPro v1.1 偏好设置"
         window.center()
         window.isReleasedWhenClosed = false
         super.init(window: window)
@@ -29,6 +30,7 @@ public final class PreferencesWindowController: NSWindowController {
     public func show() {
         viewModel.reload()
         viewModel.refreshPermissions()
+        viewModel.refreshHistoryStats()
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -45,19 +47,97 @@ final class PreferencesViewModel: ObservableObject {
     @Published var config: AppConfig
     @Published var hasScreenPermission: Bool = false
     @Published var extensionStatusText: String = "检测中…"
+    @Published var historyUsageText: String = "0 KB"
+    @Published var historyCount: Int = 0
+    @Published var launchAtLoginEnabled: Bool = false
 
     init() {
         self.config = AppConfigStore.load()
+        self.launchAtLoginEnabled = (SMAppService.mainApp.status == .enabled)
         refreshPermissions()
+        refreshHistoryStats()
     }
 
     func reload() {
+        AppConfigStore.invalidateCache()
         config = AppConfigStore.load()
+        launchAtLoginEnabled = (SMAppService.mainApp.status == .enabled)
     }
 
-    func save() {
-        AppConfigStore.save(config)
-        NotificationCenter.default.post(name: AppConfigStore.configDidChangeNotification, object: nil)
+    @discardableResult
+    func save() -> Bool {
+        do {
+            try AppConfigStore.saveOrThrow(config)
+            NotificationCenter.default.post(name: AppConfigStore.configDidChangeNotification, object: nil)
+            return true
+        } catch {
+            // Explicit failure reporting — never fake success!
+            let alert = NSAlert()
+            alert.alertStyle = .critical
+            alert.messageText = "保存设置失败"
+            alert.informativeText = error.localizedDescription
+            alert.addButton(withTitle: "知道了")
+            alert.runModal()
+            return false
+        }
+    }
+
+    func setSaveMode(_ mode: ScreenshotSaveMode) {
+        config.screenshot.saveMode = mode
+        if mode == .saveAndCopy {
+            config.screenshot.copyWhenAutoSaving = true
+        } else if mode == .saveOnly {
+            config.screenshot.copyWhenAutoSaving = false
+        }
+        save()
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+            launchAtLoginEnabled = (SMAppService.mainApp.status == .enabled)
+            ToastHUD.show(launchAtLoginEnabled ? "已开启登录时自动启动" : "已关闭登录时启动")
+        } catch {
+            launchAtLoginEnabled = (SMAppService.mainApp.status == .enabled)
+            ToastHUD.show("切换登录启动失败：\(error.localizedDescription)", duration: 2.8)
+        }
+    }
+
+    func updateHotkey(id: HotkeyIdentifier, newCombo: HotkeyCombo, setter: (inout ScreenshotConfig, HotkeyCombo) -> Void) {
+        if let conflict = HotkeyManager.internalConflict(for: id, combo: newCombo, in: config.screenshot) {
+            ToastHUD.show("与「\(conflict.displayName)」冲突，请换一个组合键", duration: 2.8)
+            return
+        }
+        var updated = config
+        setter(&updated.screenshot, newCombo)
+        // Check OS registration immediately; rollback on failure.
+        let ok = HotkeyManager.shared.register(id: id, combo: newCombo) { [id] in
+            Self.triggerHotkeyAction(for: id)
+        }
+        if !ok {
+            ToastHUD.show("快捷键 \(newCombo.displayString) 已被系统或其他应用占用，已恢复原组合", duration: 3.0)
+            return
+        }
+        config = updated
+        if save() {
+            ToastHUD.show("已更新快捷键：\(id.displayName) → \(newCombo.displayString)")
+        }
+    }
+
+    private static func triggerHotkeyAction(for id: HotkeyIdentifier) {
+        switch id {
+        case .regionCapture: ScreenshotOverlayController.shared.startCapture(mode: .interactive)
+        case .pinClipboard: _ = PinWindowManager.shared.pinFromPasteboard()
+        case .ocrCapture: ScreenshotOverlayController.shared.startCapture(mode: .ocrOnly)
+        case .delayedCapture: ScreenshotOverlayController.shared.startCapture(mode: .interactive, delaySeconds: AppConfigStore.load().screenshot.delayedSeconds)
+        case .quickMenu: QuickMenuPanelController.shared.toggleQuickMenu()
+        case .scrollingCapture: ScrollingCaptureController.shared.startScrollingCapture()
+        case .screenRecord: ScreenRecorderController.shared.toggleOrStartSelection()
+        }
     }
 
     func resetDefaultHotkeys() {
@@ -68,8 +148,82 @@ final class PreferencesViewModel: ObservableObject {
         config.screenshot.ocrCaptureHotkey = .defaultOCRCapture
         config.screenshot.delayedCaptureHotkey = .defaultDelayedCapture
         config.screenshot.quickMenuHotkey = .defaultQuickMenu
-        save()
-        ToastHUD.show("已恢复全部默认快捷键")
+        if save() {
+            ToastHUD.show("已恢复全部默认快捷键")
+        }
+    }
+
+    func refreshHistoryStats() {
+        ScreenshotHistoryStore.shared.load()
+        historyCount = ScreenshotHistoryStore.shared.items.count
+        historyUsageText = ScreenshotHistoryStore.shared.formattedDiskUsage()
+    }
+
+    func clearHistoryWithConfirm() {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "确认清空全部截图历史？"
+        alert.informativeText = "将删除历史目录中的 \(historyCount) 张副本（共 \(historyUsageText)），不会影响你另存的原文件。"
+        let cancel = alert.addButton(withTitle: "取消")
+        cancel.keyEquivalent = "\r"
+        let clear = alert.addButton(withTitle: "清空历史")
+        clear.hasDestructiveAction = true
+        if alert.runModal() == .alertSecondButtonReturn {
+            ScreenshotHistoryStore.shared.clearAll()
+            refreshHistoryStats()
+            ToastHUD.show("已清空截图历史")
+        }
+    }
+
+    func exportSettings() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "RightClickPro-settings.json"
+        if panel.runModal() == .OK, let url = panel.url {
+            do {
+                try AppConfigStore.exportConfig(config, to: url)
+                ToastHUD.show("已导出设置：\(url.lastPathComponent)")
+            } catch {
+                ToastHUD.show(error.localizedDescription, duration: 3.0)
+            }
+        }
+    }
+
+    func importSettings() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [.json]
+        if panel.runModal() == .OK, let url = panel.url {
+            do {
+                let imported = try AppConfigStore.importConfig(from: url)
+                config = imported
+                if save() {
+                    ToastHUD.show("已成功导入设置")
+                }
+            } catch {
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "无法导入配置"
+                alert.informativeText = error.localizedDescription
+                alert.addButton(withTitle: "知道了")
+                alert.runModal()
+            }
+        }
+    }
+
+    func resetAllSettings() {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "确认恢复全部默认设置？"
+        alert.informativeText = "自定义目录、快捷键与菜单开关将被重置，但已有截图和历史文件不会被删除。"
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "恢复默认")
+        if alert.runModal() == .alertSecondButtonReturn {
+            config = .defaultConfig
+            if save() {
+                ToastHUD.show("已恢复默认设置")
+            }
+        }
     }
 
     func refreshPermissions() {
@@ -125,25 +279,37 @@ final class PreferencesViewModel: ObservableObject {
         }
     }
 
-    func pickSaveDirectory() {
+    func pickScreenshotDirectory() {
+        pickDirectory { [weak self] url in
+            guard let self = self else { return }
+            self.config.screenshot.saveDirectory = url.path
+            self.save()
+        }
+    }
+
+    func pickRecordingDirectory() {
+        pickDirectory { [weak self] url in
+            guard let self = self else { return }
+            self.config.screenshot.recordingSaveDirectory = url.path
+            self.save()
+        }
+    }
+
+    private func pickDirectory(onPicked: (URL) -> Void) {
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true
         if panel.runModal() == .OK, let url = panel.url {
-            config.screenshot.saveDirectory = url.path
-            save()
+            onPicked(url)
         }
     }
 
     func addCommonPath() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        if panel.runModal() == .OK, let url = panel.url {
-            let item = CommonPathItem(displayName: url.lastPathComponent, path: url.path, enabled: true)
-            config.finder.commonPaths.append(item)
-            save()
+        pickDirectory { [weak self] url in
+            guard let self = self else { return }
+            self.config.finder.commonPaths.append(CommonPathItem(displayName: url.lastPathComponent, path: url.path, enabled: true))
+            self.save()
         }
     }
 
@@ -158,13 +324,9 @@ final class PreferencesViewModel: ObservableObject {
             let dest = destDir.appendingPathComponent(url.lastPathComponent)
             try? FileManager.default.removeItem(at: dest)
             try? FileManager.default.copyItem(at: url, to: dest)
-            let item = FileTemplateItem(
-                displayName: "\(url.deletingPathExtension().lastPathComponent) (.\(ext))",
-                fileExtension: ext,
-                customTemplatePath: dest.path,
-                enabled: true
+            config.finder.newFileTemplates.append(
+                FileTemplateItem(displayName: "\(url.deletingPathExtension().lastPathComponent) (.\(ext))", fileExtension: ext, customTemplatePath: dest.path, enabled: true)
             )
-            config.finder.newFileTemplates.append(item)
             save()
         }
     }
@@ -178,9 +340,7 @@ final class PreferencesViewModel: ObservableObject {
         if panel.runModal() == .OK, let url = panel.url {
             let name = url.deletingPathExtension().lastPathComponent
             if !config.finder.openWithApps.contains(where: { $0.appPath == url.path }) {
-                config.finder.openWithApps.append(
-                    OpenWithAppItem(displayName: name, appPath: url.path, enabled: true)
-                )
+                config.finder.openWithApps.append(OpenWithAppItem(displayName: name, appPath: url.path, enabled: true))
                 save()
             }
         }
@@ -192,8 +352,11 @@ struct PreferencesView: View {
 
     var body: some View {
         TabView {
-            ScreenshotSettingsTab(viewModel: viewModel)
-                .tabItem { Label("截屏与贴图", systemImage: "camera.viewfinder") }
+            SaveAndPrivacyTab(viewModel: viewModel)
+                .tabItem { Label("截图与保存", systemImage: "square.and.arrow.down") }
+
+            HotkeysAndRecordingTab(viewModel: viewModel)
+                .tabItem { Label("快捷键与录屏", systemImage: "record.circle") }
 
             FinderMenuSettingsTab(viewModel: viewModel)
                 .tabItem { Label("右键菜单", systemImage: "cursorarrow.click.2") }
@@ -204,78 +367,164 @@ struct PreferencesView: View {
             OpenWithAppsTab(viewModel: viewModel)
                 .tabItem { Label("打开方式", systemImage: "arrow.up.forward.app") }
 
-            PermissionsTab(viewModel: viewModel)
-                .tabItem { Label("权限与状态", systemImage: "checkmark.shield") }
+            PermissionsAndSystemTab(viewModel: viewModel)
+                .tabItem { Label("权限与系统", systemImage: "checkmark.shield") }
         }
-        .padding(16)
-        .frame(width: 700, height: 500)
+        .padding(14)
+        .frame(minWidth: 720, minHeight: 520)
     }
 }
 
-private struct ScreenshotSettingsTab: View {
+private struct SaveAndPrivacyTab: View {
     @ObservedObject var viewModel: PreferencesViewModel
 
     var body: some View {
         Form {
-            Section("快捷键（点击右侧按键即可录制，免辅助功能权限）") {
-                HotkeyRecorderRow(
-                    id: "region",
-                    hotkeyID: .regionCapture,
-                    title: "区域截屏",
-                    combo: $viewModel.config.screenshot.regionCaptureHotkey,
-                    defaultCombo: .defaultRegionCapture,
-                    onChange: viewModel.save
-                )
-                HotkeyRecorderRow(
-                    id: "scrolling",
-                    hotkeyID: .scrollingCapture,
-                    title: "滚动长截图",
-                    combo: $viewModel.config.screenshot.scrollingCaptureHotkey,
-                    defaultCombo: .defaultScrollingCapture,
-                    onChange: viewModel.save
-                )
-                HotkeyRecorderRow(
-                    id: "record",
-                    hotkeyID: .screenRecord,
-                    title: "屏幕录制（开始/停止）",
-                    combo: $viewModel.config.screenshot.screenRecordHotkey,
-                    defaultCombo: .defaultScreenRecord,
-                    onChange: viewModel.save
-                )
-                HotkeyRecorderRow(
-                    id: "pin",
-                    hotkeyID: .pinClipboard,
-                    title: "剪贴板贴图",
-                    combo: $viewModel.config.screenshot.pinClipboardHotkey,
-                    defaultCombo: .defaultPinClipboard,
-                    onChange: viewModel.save
-                )
-                HotkeyRecorderRow(
-                    id: "ocr",
-                    hotkeyID: .ocrCapture,
-                    title: "区域 OCR 识别",
-                    combo: $viewModel.config.screenshot.ocrCaptureHotkey,
-                    defaultCombo: .defaultOCRCapture,
-                    onChange: viewModel.save
-                )
-                HotkeyRecorderRow(
-                    id: "delay",
-                    hotkeyID: .delayedCapture,
-                    title: "延时截屏",
-                    combo: $viewModel.config.screenshot.delayedCaptureHotkey,
-                    defaultCombo: .defaultDelayedCapture,
-                    onChange: viewModel.save
-                )
-                HotkeyRecorderRow(
-                    id: "quick",
-                    hotkeyID: .quickMenu,
-                    title: "快捷右键面板 (iCloud 兜底)",
-                    combo: $viewModel.config.screenshot.quickMenuHotkey,
-                    defaultCombo: .defaultQuickMenu,
-                    onChange: viewModel.save
-                )
+            Section("完成截图后的默认行为（绝不会既不保存也不复制）") {
+                Picker("保存模式", selection: Binding(
+                    get: { viewModel.config.screenshot.saveMode },
+                    set: { viewModel.setSaveMode($0) }
+                )) {
+                    ForEach(ScreenshotSaveMode.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                .pickerStyle(.radioGroup)
+
                 HStack {
-                    Text("提示：需包含 ⌘ / ⌥ / ⌃ / ⇧ 中至少一个修饰键，按 Esc 取消录制")
+                    Text("自动保存目录")
+                    Spacer()
+                    Text(viewModel.config.screenshot.saveDirectory)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Button("选择…") { viewModel.pickScreenshotDirectory() }
+                        .disabled(!viewModel.config.screenshot.saveMode.shouldAutoSaveToFolder)
+                }
+
+                Picker("文件格式", selection: $viewModel.config.screenshot.defaultFormat) {
+                    ForEach(ScreenshotFormat.allCases) { fmt in
+                        Text(fmt.displayName).tag(fmt)
+                    }
+                }
+                .onChange(of: viewModel.config.screenshot.defaultFormat) { _, _ in viewModel.save() }
+
+                Picker("文件名格式", selection: $viewModel.config.screenshot.filenameFormat) {
+                    ForEach(ScreenshotFilenameFormat.allCases) { fmt in
+                        Text(fmt.displayName).tag(fmt)
+                    }
+                }
+                .onChange(of: viewModel.config.screenshot.filenameFormat) { _, _ in viewModel.save() }
+
+                Toggle("显示完成提示（Toast）", isOn: $viewModel.config.screenshot.showCompletionToast)
+                    .onChange(of: viewModel.config.screenshot.showCompletionToast) { _, _ in viewModel.save() }
+                Toggle("播放截图提示音", isOn: $viewModel.config.screenshot.playSound)
+                    .onChange(of: viewModel.config.screenshot.playSound) { _, _ in viewModel.save() }
+                Toggle("保存后在访达中显示", isOn: $viewModel.config.screenshot.revealInFinderAfterSave)
+                    .onChange(of: viewModel.config.screenshot.revealInFinderAfterSave) { _, _ in viewModel.save() }
+                Toggle("显示像素放大镜与 HEX/RGB 取色器", isOn: $viewModel.config.screenshot.showMagnifier)
+                    .onChange(of: viewModel.config.screenshot.showMagnifier) { _, _ in viewModel.save() }
+            }
+
+            Section("截图历史与隐私") {
+                Toggle("保留截图历史（开启后会在本机历史目录另存副本）", isOn: $viewModel.config.screenshot.keepHistory)
+                    .onChange(of: viewModel.config.screenshot.keepHistory) { _, _ in
+                        viewModel.save()
+                        viewModel.refreshHistoryStats()
+                    }
+                Text("当选择「仅复制到剪贴板」且关闭历史时，RightClickPro 不会在磁盘上写入任何截图副本、缓存或临时文件。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+
+                Picker("最多保留数量", selection: $viewModel.config.screenshot.maxHistoryCount) {
+                    Text("10 张").tag(10)
+                    Text("20 张").tag(20)
+                    Text("50 张").tag(50)
+                    Text("100 张").tag(100)
+                }
+                .disabled(!viewModel.config.screenshot.keepHistory)
+                .onChange(of: viewModel.config.screenshot.maxHistoryCount) { _, newVal in
+                    viewModel.save()
+                    ScreenshotHistoryStore.shared.prune(maxCount: newVal, retentionDays: viewModel.config.screenshot.historyRetentionDays)
+                    viewModel.refreshHistoryStats()
+                }
+
+                Picker("按时间自动清理", selection: $viewModel.config.screenshot.historyRetentionDays) {
+                    Text("关闭自动清理").tag(0)
+                    Text("仅保留 7 天").tag(7)
+                    Text("仅保留 30 天").tag(30)
+                }
+                .disabled(!viewModel.config.screenshot.keepHistory)
+                .onChange(of: viewModel.config.screenshot.historyRetentionDays) { _, newVal in
+                    viewModel.save()
+                    ScreenshotHistoryStore.shared.prune(maxCount: viewModel.config.screenshot.maxHistoryCount, retentionDays: newVal)
+                    viewModel.refreshHistoryStats()
+                }
+
+                HStack {
+                    Text("当前历史占用：\(viewModel.historyCount) 张 · \(viewModel.historyUsageText)")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Button("一键清空历史…") { viewModel.clearHistoryWithConfirm() }
+                        .disabled(viewModel.historyCount == 0)
+                }
+            }
+
+            Section("OCR 与贴图") {
+                Picker("OCR 识别完成后", selection: $viewModel.config.screenshot.ocrBehavior) {
+                    ForEach(OCRCompletionBehavior.allCases) { b in
+                        Text(b.displayName).tag(b)
+                    }
+                }
+                .onChange(of: viewModel.config.screenshot.ocrBehavior) { _, _ in viewModel.save() }
+
+                Picker("OCR 默认排版", selection: $viewModel.config.screenshot.ocrFormatMode) {
+                    ForEach(OCRTextFormatMode.allCases) { m in
+                        Text(m.displayName).tag(m)
+                    }
+                }
+                .onChange(of: viewModel.config.screenshot.ocrFormatMode) { _, _ in viewModel.save() }
+
+                Toggle("双击贴图窗口关闭", isOn: $viewModel.config.pin.doubleClickToClose)
+                    .onChange(of: viewModel.config.pin.doubleClickToClose) { _, _ in viewModel.save() }
+                Toggle("贴图靠近屏幕边缘自动吸附", isOn: $viewModel.config.pin.snapToScreenEdges)
+                    .onChange(of: viewModel.config.pin.snapToScreenEdges) { _, _ in viewModel.save() }
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+private struct HotkeysAndRecordingTab: View {
+    @ObservedObject var viewModel: PreferencesViewModel
+
+    var body: some View {
+        Form {
+            Section("快捷键（点击右侧按键录制，冲突自动检测并回滚）") {
+                HotkeyRecorderRow(id: "region", hotkeyID: .regionCapture, title: "区域截屏", combo: viewModel.config.screenshot.regionCaptureHotkey, defaultCombo: .defaultRegionCapture) { new in
+                    viewModel.updateHotkey(id: .regionCapture, newCombo: new) { $0.regionCaptureHotkey = $1 }
+                }
+                HotkeyRecorderRow(id: "scrolling", hotkeyID: .scrollingCapture, title: "滚动长截图", combo: viewModel.config.screenshot.scrollingCaptureHotkey, defaultCombo: .defaultScrollingCapture) { new in
+                    viewModel.updateHotkey(id: .scrollingCapture, newCombo: new) { $0.scrollingCaptureHotkey = $1 }
+                }
+                HotkeyRecorderRow(id: "record", hotkeyID: .screenRecord, title: "屏幕录制（开始/停止）", combo: viewModel.config.screenshot.screenRecordHotkey, defaultCombo: .defaultScreenRecord) { new in
+                    viewModel.updateHotkey(id: .screenRecord, newCombo: new) { $0.screenRecordHotkey = $1 }
+                }
+                HotkeyRecorderRow(id: "pin", hotkeyID: .pinClipboard, title: "剪贴板贴图", combo: viewModel.config.screenshot.pinClipboardHotkey, defaultCombo: .defaultPinClipboard) { new in
+                    viewModel.updateHotkey(id: .pinClipboard, newCombo: new) { $0.pinClipboardHotkey = $1 }
+                }
+                HotkeyRecorderRow(id: "ocr", hotkeyID: .ocrCapture, title: "区域 OCR / 二维码", combo: viewModel.config.screenshot.ocrCaptureHotkey, defaultCombo: .defaultOCRCapture) { new in
+                    viewModel.updateHotkey(id: .ocrCapture, newCombo: new) { $0.ocrCaptureHotkey = $1 }
+                }
+                HotkeyRecorderRow(id: "delay", hotkeyID: .delayedCapture, title: "延时截屏", combo: viewModel.config.screenshot.delayedCaptureHotkey, defaultCombo: .defaultDelayedCapture) { new in
+                    viewModel.updateHotkey(id: .delayedCapture, newCombo: new) { $0.delayedCaptureHotkey = $1 }
+                }
+                HotkeyRecorderRow(id: "quick", hotkeyID: .quickMenu, title: "快捷右键面板 (iCloud 兜底)", combo: viewModel.config.screenshot.quickMenuHotkey, defaultCombo: .defaultQuickMenu) { new in
+                    viewModel.updateHotkey(id: .quickMenu, newCombo: new) { $0.quickMenuHotkey = $1 }
+                }
+                HStack {
+                    Text("按 Esc 取消录制，需至少包含 ⌘ / ⌥ / ⌃ / ⇧ 之一")
                         .font(.caption)
                         .foregroundColor(.secondary)
                     Spacer()
@@ -287,13 +536,25 @@ private struct ScreenshotSettingsTab: View {
                 }
             }
 
-            Section("屏幕录制设置") {
+            Section("MP4 / GIF 录屏设置（与截图目录独立）") {
+                HStack {
+                    Text("录屏保存目录")
+                    Spacer()
+                    Text(viewModel.config.screenshot.recordingSaveDirectory)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Button("选择…") { viewModel.pickRecordingDirectory() }
+                }
                 Picker("默认录屏格式", selection: $viewModel.config.screenshot.recordingFormat) {
-                    ForEach(RecordingFormat.allCases) { fmt in
-                        Text(fmt.displayName).tag(fmt)
-                    }
+                    ForEach(RecordingFormat.allCases) { fmt in Text(fmt.displayName).tag(fmt) }
                 }
                 .onChange(of: viewModel.config.screenshot.recordingFormat) { _, _ in viewModel.save() }
+
+                Picker("MP4 分辨率", selection: $viewModel.config.screenshot.recordingResolution) {
+                    ForEach(RecordingResolution.allCases) { res in Text(res.displayName).tag(res) }
+                }
+                .onChange(of: viewModel.config.screenshot.recordingResolution) { _, _ in viewModel.save() }
 
                 Picker("MP4 帧率", selection: $viewModel.config.screenshot.recordingFPS) {
                     Text("30 fps").tag(30)
@@ -301,60 +562,45 @@ private struct ScreenshotSettingsTab: View {
                 }
                 .onChange(of: viewModel.config.screenshot.recordingFPS) { _, _ in viewModel.save() }
 
+                Picker("开始倒计时", selection: $viewModel.config.screenshot.recordingCountdownSeconds) {
+                    Text("立即开始").tag(0)
+                    Text("3 秒倒计时").tag(3)
+                }
+                .onChange(of: viewModel.config.screenshot.recordingCountdownSeconds) { _, _ in viewModel.save() }
+
                 Toggle("录屏时包含鼠标指针", isOn: $viewModel.config.screenshot.recordingIncludeCursor)
                     .onChange(of: viewModel.config.screenshot.recordingIncludeCursor) { _, _ in viewModel.save() }
-                Toggle("MP4 录屏同时录制系统声音", isOn: $viewModel.config.screenshot.recordingCaptureSystemAudio)
+                Toggle("MP4 录制系统声音", isOn: $viewModel.config.screenshot.recordingCaptureSystemAudio)
                     .onChange(of: viewModel.config.screenshot.recordingCaptureSystemAudio) { _, _ in viewModel.save() }
-            }
+                Toggle("MP4 录制麦克风（macOS 15+，按需申请权限）", isOn: $viewModel.config.screenshot.recordingCaptureMicrophone)
+                    .onChange(of: viewModel.config.screenshot.recordingCaptureMicrophone) { _, _ in viewModel.save() }
 
-            Section("截屏偏好") {
-                HStack {
-                    Text("默认保存目录")
-                    Spacer()
-                    Text(viewModel.config.screenshot.saveDirectory)
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Button("选择…") { viewModel.pickSaveDirectory() }
+                Picker("GIF 帧率", selection: $viewModel.config.screenshot.gifFPS) {
+                    Text("8 fps").tag(8)
+                    Text("10 fps").tag(10)
+                    Text("15 fps").tag(15)
                 }
-                Picker("默认保存格式", selection: $viewModel.config.screenshot.defaultFormat) {
-                    ForEach(ScreenshotFormat.allCases) { fmt in
-                        Text(fmt.displayName).tag(fmt)
-                    }
+                .onChange(of: viewModel.config.screenshot.gifFPS) { _, _ in viewModel.save() }
+
+                Picker("GIF 最大宽度", selection: $viewModel.config.screenshot.gifMaxWidth) {
+                    Text("640 px").tag(640)
+                    Text("960 px").tag(960)
+                    Text("1280 px").tag(1280)
                 }
-                .onChange(of: viewModel.config.screenshot.defaultFormat) { _, _ in viewModel.save() }
+                .onChange(of: viewModel.config.screenshot.gifMaxWidth) { _, _ in viewModel.save() }
 
-                Toggle("显示像素放大镜与 HEX/RGB 取色器", isOn: $viewModel.config.screenshot.showMagnifier)
-                    .onChange(of: viewModel.config.screenshot.showMagnifier) { _, _ in viewModel.save() }
-                Toggle("播放截屏提示音", isOn: $viewModel.config.screenshot.playSound)
-                    .onChange(of: viewModel.config.screenshot.playSound) { _, _ in viewModel.save() }
-                Toggle("保存文件时同时复制到剪贴板", isOn: $viewModel.config.screenshot.autoCopyToClipboard)
-                    .onChange(of: viewModel.config.screenshot.autoCopyToClipboard) { _, _ in viewModel.save() }
-                Toggle("保留最近 20 条截屏历史", isOn: $viewModel.config.screenshot.keepHistory)
-                    .onChange(of: viewModel.config.screenshot.keepHistory) { _, _ in viewModel.save() }
-            }
-
-            Section("贴图置顶") {
-                Toggle("双击贴图窗口关闭", isOn: $viewModel.config.pin.doubleClickToClose)
-                    .onChange(of: viewModel.config.pin.doubleClickToClose) { _, _ in viewModel.save() }
-                Toggle("显示圆角与阴影", isOn: $viewModel.config.pin.showShadowAndRoundedCorners)
-                    .onChange(of: viewModel.config.pin.showShadowAndRoundedCorners) { _, _ in viewModel.save() }
                 HStack {
-                    Text("默认透明度")
-                    Slider(value: $viewModel.config.pin.defaultOpacity, in: 0.3...1.0, step: 0.05) {
-                        EmptyView()
-                    }
-                    .onChange(of: viewModel.config.pin.defaultOpacity) { _, _ in viewModel.save() }
-                    Text("\(Int((viewModel.config.pin.defaultOpacity * 100).rounded()))%")
+                    Text("GIF 画质")
+                    Slider(value: $viewModel.config.screenshot.gifQuality, in: 0.4...1.0, step: 0.1) { EmptyView() }
+                        .onChange(of: viewModel.config.screenshot.gifQuality) { _, _ in viewModel.save() }
+                    Text("\(Int((viewModel.config.screenshot.gifQuality * 100).rounded()))%")
                         .monospacedDigit()
                         .frame(width: 44, alignment: .trailing)
                 }
             }
         }
         .formStyle(.grouped)
-        .onDisappear {
-            HotkeyRecorderCenter.shared.stopRecording()
-        }
+        .onDisappear { HotkeyRecorderCenter.shared.stopRecording() }
     }
 }
 
@@ -374,21 +620,14 @@ final class HotkeyRecorderCenter: ObservableObject {
 
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self = self else { return event }
-            if event.keyCode == 53 { // Esc cancels
-                self.stopRecording()
-                return nil
-            }
+            if event.keyCode == 53 { self.stopRecording(); return nil }
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             var carbonMods: UInt32 = 0
             if flags.contains(.control) { carbonMods |= 4096 }
             if flags.contains(.option) { carbonMods |= 2048 }
             if flags.contains(.shift) { carbonMods |= 512 }
             if flags.contains(.command) { carbonMods |= 256 }
-
-            guard carbonMods != 0 else {
-                NSSound.beep()
-                return nil
-            }
+            guard carbonMods != 0 else { NSSound.beep(); return nil }
             let combo = HotkeyCombo(keyCode: UInt32(event.keyCode), modifiers: carbonMods)
             let handler = self.onCapture
             self.stopRecording()
@@ -412,9 +651,9 @@ private struct HotkeyRecorderRow: View {
     let id: String
     let hotkeyID: HotkeyIdentifier
     let title: String
-    @Binding var combo: HotkeyCombo
+    let combo: HotkeyCombo
     let defaultCombo: HotkeyCombo
-    let onChange: () -> Void
+    let onSelect: (HotkeyCombo) -> Void
     @ObservedObject private var recorder = HotkeyRecorderCenter.shared
 
     private var isRecording: Bool { recorder.recordingID == id }
@@ -437,11 +676,7 @@ private struct HotkeyRecorderRow: View {
                 if isRecording {
                     recorder.stopRecording()
                 } else {
-                    recorder.startRecording(id: id) { newCombo in
-                        combo = newCombo
-                        onChange()
-                        ToastHUD.show("已更新快捷键：\(title) → \(newCombo.displayString)")
-                    }
+                    recorder.startRecording(id: id) { onSelect($0) }
                 }
             } label: {
                 Text(isRecording ? "请按下快捷键…" : combo.displayString)
@@ -452,18 +687,12 @@ private struct HotkeyRecorderRow: View {
                     .padding(.vertical, 4)
                     .background(isRecording ? Color.accentColor : Color.secondary.opacity(0.16))
                     .cornerRadius(6)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6)
-                            .stroke(isRecording ? Color.accentColor : Color.clear, lineWidth: 1.5)
-                    )
             }
             .buttonStyle(.plain)
-            .help("点击后按下新的组合键")
 
             Button {
                 recorder.stopRecording()
-                combo = defaultCombo
-                onChange()
+                onSelect(defaultCombo)
             } label: {
                 Image(systemName: "arrow.counterclockwise")
                     .font(.system(size: 11))
@@ -471,7 +700,6 @@ private struct HotkeyRecorderRow: View {
             }
             .buttonStyle(.borderless)
             .disabled(combo == defaultCombo)
-            .help("重置为默认 \(defaultCombo.displayString)")
         }
     }
 }
@@ -481,14 +709,14 @@ private struct FinderMenuSettingsTab: View {
 
     var body: some View {
         Form {
-            Section("截屏与图片联动（推荐）") {
-                Toggle("在右键菜单显示「立即截屏」「贴图置顶」「标注」「OCR 识别」", isOn: $viewModel.config.finder.enableScreenshotActions)
+            Section("截屏与图片联动") {
+                Toggle("在右键菜单显示「截屏 / 长截图 / 录屏 / 贴图 / 标注 / OCR」", isOn: $viewModel.config.finder.enableScreenshotActions)
                     .onChange(of: viewModel.config.finder.enableScreenshotActions) { _, _ in viewModel.save() }
                 Toggle("选中图片时显示「图片格式转换 (PNG/JPG/HEIC) 与生成 .icns」", isOn: $viewModel.config.finder.enableImageTools)
                     .onChange(of: viewModel.config.finder.enableImageTools) { _, _ in viewModel.save() }
             }
 
-            Section("精简高频右键功能") {
+            Section("精简高频右键功能（访达与 ⌥R 快捷面板同步生效）") {
                 Toggle("新建文件", isOn: $viewModel.config.finder.enableNewFile)
                     .onChange(of: viewModel.config.finder.enableNewFile) { _, _ in viewModel.save() }
                 Toggle("新建文件后自动打开", isOn: $viewModel.config.finder.autoOpenAfterCreateFile)
@@ -497,10 +725,10 @@ private struct FinderMenuSettingsTab: View {
                     .onChange(of: viewModel.config.finder.enableCopyPathAndName) { _, _ in viewModel.save() }
                 Toggle("剪切 / 粘贴文件", isOn: $viewModel.config.finder.enableCutAndPaste)
                     .onChange(of: viewModel.config.finder.enableCutAndPaste) { _, _ in viewModel.save() }
-                Toggle("彻底删除（跳过废纸篓）", isOn: $viewModel.config.finder.enableDeleteDirectly)
+                Toggle("移到废纸篓（默认开启，安全可恢复）", isOn: $viewModel.config.finder.enableMoveToTrash)
+                    .onChange(of: viewModel.config.finder.enableMoveToTrash) { _, _ in viewModel.save() }
+                Toggle("启用永久删除（跳过废纸篓，每次强制确认完整路径）", isOn: $viewModel.config.finder.enableDeleteDirectly)
                     .onChange(of: viewModel.config.finder.enableDeleteDirectly) { _, _ in viewModel.save() }
-                Toggle("彻底删除前弹出确认框", isOn: $viewModel.config.finder.confirmBeforeDelete)
-                    .onChange(of: viewModel.config.finder.confirmBeforeDelete) { _, _ in viewModel.save() }
                 Toggle("在终端 / 自定义 App 打开", isOn: $viewModel.config.finder.enableOpenWithApps)
                     .onChange(of: viewModel.config.finder.enableOpenWithApps) { _, _ in viewModel.save() }
                 Toggle("常用目录快速跳转", isOn: $viewModel.config.finder.enableCommonPaths)
@@ -523,28 +751,19 @@ private struct TemplatesAndPathsTab: View {
                     List {
                         ForEach($viewModel.config.finder.newFileTemplates) { $tpl in
                             HStack {
-                                Toggle("", isOn: $tpl.enabled)
-                                    .labelsHidden()
-                                    .onChange(of: tpl.enabled) { _, _ in viewModel.save() }
+                                Toggle("", isOn: $tpl.enabled).labelsHidden().onChange(of: tpl.enabled) { _, _ in viewModel.save() }
                                 Text(tpl.displayName)
                                 Spacer()
-                                Text(".\(tpl.fileExtension)")
-                                    .foregroundColor(.secondary)
-                                    .font(.caption)
+                                Text(".\(tpl.fileExtension)").foregroundColor(.secondary).font(.caption)
                                 Button(role: .destructive) {
                                     viewModel.config.finder.newFileTemplates.removeAll { $0.id == tpl.id }
                                     viewModel.save()
-                                } label: {
-                                    Image(systemName: "trash")
-                                }
+                                } label: { Image(systemName: "trash") }
                                 .buttonStyle(.borderless)
                             }
                         }
                     }
-                    HStack {
-                        Spacer()
-                        Button("添加自定义模板文件…") { viewModel.addCustomTemplate() }
-                    }
+                    HStack { Spacer(); Button("添加自定义模板文件…") { viewModel.addCustomTemplate() } }
                 }
             }
 
@@ -553,30 +772,19 @@ private struct TemplatesAndPathsTab: View {
                     List {
                         ForEach($viewModel.config.finder.commonPaths) { $item in
                             HStack {
-                                Toggle("", isOn: $item.enabled)
-                                    .labelsHidden()
-                                    .onChange(of: item.enabled) { _, _ in viewModel.save() }
+                                Toggle("", isOn: $item.enabled).labelsHidden().onChange(of: item.enabled) { _, _ in viewModel.save() }
                                 Text(item.displayName)
-                                Text(item.path)
-                                    .foregroundColor(.secondary)
-                                    .font(.caption)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
+                                Text(item.path).foregroundColor(.secondary).font(.caption).lineLimit(1).truncationMode(.middle)
                                 Spacer()
                                 Button(role: .destructive) {
                                     viewModel.config.finder.commonPaths.removeAll { $0.id == item.id }
                                     viewModel.save()
-                                } label: {
-                                    Image(systemName: "trash")
-                                }
+                                } label: { Image(systemName: "trash") }
                                 .buttonStyle(.borderless)
                             }
                         }
                     }
-                    HStack {
-                        Spacer()
-                        Button("添加常用目录…") { viewModel.addCommonPath() }
-                    }
+                    HStack { Spacer(); Button("添加常用目录…") { viewModel.addCommonPath() } }
                 }
             }
         }
@@ -596,23 +804,16 @@ private struct OpenWithAppsTab: View {
             List {
                 ForEach($viewModel.config.finder.openWithApps) { $app in
                     HStack {
-                        Toggle("", isOn: $app.enabled)
-                            .labelsHidden()
-                            .onChange(of: app.enabled) { _, _ in viewModel.save() }
+                        Toggle("", isOn: $app.enabled).labelsHidden().onChange(of: app.enabled) { _, _ in viewModel.save() }
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(app.displayName)
-                                .font(.body)
-                            Text(app.appPath)
-                                .font(.caption)
-                                .foregroundColor(.secondary)
+                            Text(app.displayName).font(.body)
+                            Text(app.appPath).font(.caption).foregroundColor(.secondary)
                         }
                         Spacer()
                         Button(role: .destructive) {
                             viewModel.config.finder.openWithApps.removeAll { $0.id == app.id }
                             viewModel.save()
-                        } label: {
-                            Image(systemName: "trash")
-                        }
+                        } label: { Image(systemName: "trash") }
                         .buttonStyle(.borderless)
                     }
                     .padding(.vertical, 2)
@@ -621,22 +822,20 @@ private struct OpenWithAppsTab: View {
 
             HStack {
                 Spacer()
-                Button("添加本机 App…") {
-                    viewModel.addOpenWithApp()
-                }
-                .buttonStyle(.borderedProminent)
+                Button("添加本机 App…") { viewModel.addOpenWithApp() }
+                    .buttonStyle(.borderedProminent)
             }
         }
         .padding(.vertical, 6)
     }
 }
 
-private struct PermissionsTab: View {
+private struct PermissionsAndSystemTab: View {
     @ObservedObject var viewModel: PreferencesViewModel
 
     var body: some View {
         Form {
-            Section("屏幕录制权限（截屏 / OCR / 放大镜必需）") {
+            Section("屏幕录制权限（截屏 / 长截图 / 录屏 / OCR 必需）") {
                 HStack {
                     Image(systemName: viewModel.hasScreenPermission ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                         .foregroundColor(viewModel.hasScreenPermission ? .green : .orange)
@@ -657,9 +856,6 @@ private struct PermissionsTab: View {
                     }
                     Button("刷新状态") { viewModel.refreshPermissions() }
                 }
-                Text("提示：本地重新编译更新后，系统设置里可能仍显示「已开启」，但旧签名已失效；点「重置旧权限并重新授权」后重新勾选即可恢复。")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
             }
 
             Section("访达扩展（FinderSync 右键菜单）") {
@@ -673,12 +869,27 @@ private struct PermissionsTab: View {
                         }
                     }
                 }
-                Text("提示：macOS 14+ 系统会在 iCloud Drive 等云盘目录限制第三方访达扩展显示。此时可按 ⌥R 呼出快捷右键面板。")
+                Text("提示：macOS 14+ 在 iCloud Drive 等受限目录可随时按 ⌥R 呼出快捷右键面板。")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
 
-            Section("配置文件位置") {
+            Section("启动与外观") {
+                Toggle("登录时自动启动 RightClickPro", isOn: Binding(
+                    get: { viewModel.launchAtLoginEnabled },
+                    set: { viewModel.setLaunchAtLogin($0) }
+                ))
+                Toggle("隐藏顶部菜单栏图标（隐藏后重新打开 App 即可进入设置）", isOn: $viewModel.config.screenshot.hideMenuBarIcon)
+                    .onChange(of: viewModel.config.screenshot.hideMenuBarIcon) { _, _ in viewModel.save() }
+            }
+
+            Section("配置管理") {
+                HStack {
+                    Button("导出设置…") { viewModel.exportSettings() }
+                    Button("导入设置…") { viewModel.importSettings() }
+                    Spacer()
+                    Button("恢复默认设置…", role: .destructive) { viewModel.resetAllSettings() }
+                }
                 HStack {
                     Text(AppConfigStore.configFileURL().path)
                         .font(.caption)
@@ -686,7 +897,7 @@ private struct PermissionsTab: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer()
-                    Button("在访达中打开") {
+                    Button("在访达中显示") {
                         NSWorkspace.shared.activateFileViewerSelecting([AppConfigStore.configFileURL()])
                     }
                 }

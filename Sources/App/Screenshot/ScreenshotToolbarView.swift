@@ -18,7 +18,7 @@ public final class ScreenshotToolbarView: NSVisualEffectView {
 
     public private(set) var selectedTool: AnnotationTool = .rectangle
     public private(set) var selectedColorHex: String = "#FF3B30"
-    public private(set) var selectedLineWidth: CGFloat = 3.0
+    public private(set) var selectedLineWidth: CGFloat = 3.5
 
     private var toolButtons: [AnnotationTool: NSButton] = [:]
     private var colorButtons: [String: NSButton] = [:]
@@ -37,7 +37,7 @@ public final class ScreenshotToolbarView: NSVisualEffectView {
         self.showSaveAndCancel = showSaveAndCancel
         self.showPinButton = showPinButton
         self.confirmTitle = confirmTitle
-        super.init(frame: NSRect(x: 0, y: 0, width: 700, height: 42))
+        super.init(frame: NSRect(x: 0, y: 0, width: 820, height: 42))
         setup()
     }
 
@@ -58,6 +58,30 @@ public final class ScreenshotToolbarView: NSVisualEffectView {
         refreshToolHighlights()
     }
 
+    public func restoreLastPreferences() {
+        let cfg = AppConfigStore.load().screenshot
+        if let t = AnnotationTool(rawValue: cfg.lastAnnotationToolRaw) {
+            selectedTool = t
+        }
+        if AnnotationPalette.presetHexColors.contains(cfg.lastAnnotationColorHex) {
+            selectedColorHex = cfg.lastAnnotationColorHex
+        }
+        if [2.0, 3.5, 6.0].contains(cfg.lastAnnotationLineWidth) {
+            selectedLineWidth = CGFloat(cfg.lastAnnotationLineWidth)
+        }
+        refreshToolHighlights()
+        refreshColorHighlights()
+        refreshWidthHighlights()
+    }
+
+    private func persistPreferences() {
+        var cfg = AppConfigStore.load()
+        cfg.screenshot.lastAnnotationToolRaw = selectedTool.rawValue
+        cfg.screenshot.lastAnnotationColorHex = selectedColorHex
+        cfg.screenshot.lastAnnotationLineWidth = Double(selectedLineWidth)
+        AppConfigStore.save(cfg)
+    }
+
     private func setup() {
         material = .hudWindow
         blendingMode = .behindWindow
@@ -73,7 +97,7 @@ public final class ScreenshotToolbarView: NSVisualEffectView {
         let mainRow = NSStackView()
         mainRow.orientation = .horizontal
         mainRow.alignment = .centerY
-        mainRow.spacing = 4
+        mainRow.spacing = 3
         mainRow.edgeInsets = NSEdgeInsets(top: 5, left: 8, bottom: 5, right: 8)
         mainRow.translatesAutoresizingMaskIntoConstraints = false
         addSubview(mainRow)
@@ -85,15 +109,16 @@ public final class ScreenshotToolbarView: NSVisualEffectView {
             mainRow.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
 
-        // Tool buttons
         let orderedTools: [AnnotationTool] = [
-            .rectangle, .ellipse, .arrow, .line, .freehand, .highlighter, .text, .stepNumber, .mosaic
+            .select, .rectangle, .dashedRectangle, .ellipse, .arrow, .line,
+            .freehand, .highlighter, .text, .stepNumber, .mosaic, .blur, .solidRedact
         ]
         for tool in orderedTools {
             let btn = makeIconButton(symbol: tool.symbolName, tooltip: tool.displayName) { [weak self] in
                 guard let self = self else { return }
-                self.selectedTool = (self.selectedTool == tool) ? .select : tool
+                self.selectedTool = (self.selectedTool == tool && tool != .select) ? .select : tool
                 self.refreshToolHighlights()
+                self.persistPreferences()
                 self.delegate?.toolbar(self, didSelectTool: self.selectedTool)
             }
             toolButtons[tool] = btn
@@ -102,7 +127,6 @@ public final class ScreenshotToolbarView: NSVisualEffectView {
 
         mainRow.addArrangedSubview(makeDivider())
 
-        // Color swatches
         for hex in AnnotationPalette.presetHexColors {
             let btn = makeColorButton(hex: hex)
             colorButtons[hex] = btn
@@ -111,7 +135,6 @@ public final class ScreenshotToolbarView: NSVisualEffectView {
 
         mainRow.addArrangedSubview(makeDivider())
 
-        // Stroke widths
         let widths: [(CGFloat, String, CGFloat)] = [
             (2.0, "细", 6),
             (3.5, "中", 9),
@@ -125,7 +148,6 @@ public final class ScreenshotToolbarView: NSVisualEffectView {
 
         mainRow.addArrangedSubview(makeDivider())
 
-        // Undo / Redo
         undoButton = makeIconButton(symbol: "arrow.uturn.backward", tooltip: "撤销 (⌘Z)") { [weak self] in
             guard let self = self else { return }
             self.delegate?.toolbarDidUndo(self)
@@ -140,8 +162,7 @@ public final class ScreenshotToolbarView: NSVisualEffectView {
 
         mainRow.addArrangedSubview(makeDivider())
 
-        // Actions: OCR, Pin, Save, Cancel, Confirm
-        let ocrBtn = makeIconButton(symbol: "text.viewfinder", tooltip: "识别文字 (OCR)") { [weak self] in
+        let ocrBtn = makeIconButton(symbol: "text.viewfinder", tooltip: "识别文字 / 二维码 (OCR)") { [weak self] in
             guard let self = self else { return }
             self.delegate?.toolbarDidTriggerOCR(self)
         }
@@ -156,7 +177,7 @@ public final class ScreenshotToolbarView: NSVisualEffectView {
         }
 
         if showSaveAndCancel {
-            let saveBtn = makeIconButton(symbol: "square.and.arrow.down", tooltip: "保存图片 (⌘S)") { [weak self] in
+            let saveBtn = makeIconButton(symbol: "square.and.arrow.down", tooltip: "另存为… (⌘S)") { [weak self] in
                 guard let self = self else { return }
                 self.delegate?.toolbarDidTriggerSave(self)
             }
@@ -169,7 +190,7 @@ public final class ScreenshotToolbarView: NSVisualEffectView {
             mainRow.addArrangedSubview(cancelBtn)
         }
 
-        let confirmBtn = makePrimaryButton(title: confirmTitle, tooltip: "复制并完成 (Enter)") { [weak self] in
+        let confirmBtn = makePrimaryButton(title: confirmTitle, tooltip: "完成 (Enter / 双击选区)") { [weak self] in
             guard let self = self else { return }
             self.delegate?.toolbarDidConfirm(self)
         }
@@ -203,13 +224,13 @@ public final class ScreenshotToolbarView: NSVisualEffectView {
         btn.layer?.cornerRadius = 6
         btn.toolTip = tooltip
         btn.contentTintColor = .white
-        let cfg = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)
+        let cfg = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
         btn.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)?.withSymbolConfiguration(cfg)
         btn.imagePosition = .imageOnly
         btn.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
-            btn.widthAnchor.constraint(equalToConstant: 28),
-            btn.heightAnchor.constraint(equalToConstant: 28),
+            btn.widthAnchor.constraint(equalToConstant: 26),
+            btn.heightAnchor.constraint(equalToConstant: 26),
         ])
         return btn
     }
@@ -219,18 +240,19 @@ public final class ScreenshotToolbarView: NSVisualEffectView {
             guard let self = self else { return }
             self.selectedColorHex = hex
             self.refreshColorHighlights()
+            self.persistPreferences()
             self.delegate?.toolbar(self, didSelectColor: hex)
         }
         btn.isBordered = false
         btn.title = ""
         btn.wantsLayer = true
-        btn.layer?.cornerRadius = 8
+        btn.layer?.cornerRadius = 7.5
         btn.layer?.backgroundColor = AnnotationPalette.cgColor(hex: hex)
         btn.toolTip = hex
         btn.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
-            btn.widthAnchor.constraint(equalToConstant: 16),
-            btn.heightAnchor.constraint(equalToConstant: 16),
+            btn.widthAnchor.constraint(equalToConstant: 15),
+            btn.heightAnchor.constraint(equalToConstant: 15),
         ])
         return btn
     }
@@ -240,6 +262,7 @@ public final class ScreenshotToolbarView: NSVisualEffectView {
             guard let self = self else { return }
             self.selectedLineWidth = width
             self.refreshWidthHighlights()
+            self.persistPreferences()
             self.delegate?.toolbar(self, didSelectLineWidth: width)
         }
         btn.isBordered = false
@@ -249,7 +272,7 @@ public final class ScreenshotToolbarView: NSVisualEffectView {
         btn.toolTip = "线宽：\(label)"
         btn.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
-            btn.widthAnchor.constraint(equalToConstant: 22),
+            btn.widthAnchor.constraint(equalToConstant: 21),
             btn.heightAnchor.constraint(equalToConstant: 24),
         ])
         let dot = NSView()
@@ -279,7 +302,7 @@ public final class ScreenshotToolbarView: NSVisualEffectView {
         btn.toolTip = tooltip
         btn.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
-            btn.widthAnchor.constraint(greaterThanOrEqualToConstant: 52),
+            btn.widthAnchor.constraint(greaterThanOrEqualToConstant: 50),
             btn.heightAnchor.constraint(equalToConstant: 26),
         ])
         return btn

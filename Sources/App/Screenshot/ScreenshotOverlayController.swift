@@ -1,23 +1,95 @@
 import AppKit
 import CoreGraphics
 
-public enum ScreenshotCompletionMode {
+public enum ScreenshotCompletionMode: Equatable, Sendable {
     case interactive
     case ocrOnly
     case fullScreenInstant
     case regionCallback
 }
 
-public final class ScreenshotOverlayController {
+public enum AspectRatioPreset: String, CaseIterable, Sendable {
+    case free = "自由"
+    case square = "1:1"
+    case r4x3 = "4:3"
+    case r16x9 = "16:9"
+    case r9x16 = "9:16"
+
+    public var ratio: CGFloat? {
+        switch self {
+        case .free: return nil
+        case .square: return 1.0
+        case .r4x3: return 4.0 / 3.0
+        case .r16x9: return 16.0 / 9.0
+        case .r9x16: return 9.0 / 16.0
+        }
+    }
+}
+
+/// Pure session state helper so tests can verify `presentOverlays` never clears an active callback/hint.
+public final class OverlaySessionState {
+    public private(set) var activeSessionID: UInt64 = 0
+    public private(set) var isCapturing: Bool = false
+    public private(set) var regionCallback: ((CapturedDisplay, CGRect) -> Void)?
+    public private(set) var regionHint: String?
+    public private(set) var mode: ScreenshotCompletionMode = .interactive
+    public private(set) var saveDirectory: URL?
+    private var callbackFired: Bool = false
+
+    public init() {}
+
+    @discardableResult
+    public func begin(
+        mode: ScreenshotCompletionMode,
+        saveDirectory: URL? = nil,
+        hint: String? = nil,
+        onRegionSelected: ((CapturedDisplay, CGRect) -> Void)? = nil
+    ) -> UInt64 {
+        activeSessionID &+= 1
+        isCapturing = true
+        self.mode = mode
+        self.saveDirectory = saveDirectory
+        self.regionHint = hint
+        self.regionCallback = onRegionSelected
+        self.callbackFired = false
+        return activeSessionID
+    }
+
+    public func isCurrent(sessionID: UInt64) -> Bool {
+        isCapturing && sessionID == activeSessionID
+    }
+
+    /// Fires the region callback AT MOST ONCE and returns true if invoked.
+    @discardableResult
+    public func fireRegionCallbackOnce(sessionID: UInt64, display: CapturedDisplay, rect: CGRect) -> Bool {
+        guard isCurrent(sessionID: sessionID), !callbackFired, let cb = regionCallback else {
+            return false
+        }
+        callbackFired = true
+        end(sessionID: sessionID)
+        cb(display, rect)
+        return true
+    }
+
+    public func end(sessionID: UInt64? = nil) {
+        if let sid = sessionID, sid != activeSessionID {
+            return
+        }
+        isCapturing = false
+        regionCallback = nil
+        regionHint = nil
+        saveDirectory = nil
+        callbackFired = false
+    }
+}
+
+public final class ScreenshotOverlayController: @unchecked Sendable {
     public static let shared = ScreenshotOverlayController()
 
+    private let session = OverlaySessionState()
     private var windows: [OverlayWindow] = []
-    private var isCapturing = false
     private var lastSelectionGlobalRect: CGRect?
-    private var currentSaveDirectory: URL?
-    private var currentMode: ScreenshotCompletionMode = .interactive
-    private var regionCallback: ((CapturedDisplay, CGRect) -> Void)?
-    private var regionHint: String?
+    private var delayWorkItem: DispatchWorkItem?
 
     private init() {}
 
@@ -25,14 +97,7 @@ public final class ScreenshotOverlayController {
         hint: String,
         onSelected: @escaping (CapturedDisplay, CGRect) -> Void
     ) {
-        guard !isCapturing else { return }
-        regionCallback = onSelected
-        regionHint = hint
-        startCapture(mode: .regionCallback, saveDirectory: nil, delaySeconds: 0)
-    }
-
-    public func showPermissionAlertPublic() {
-        showPermissionAlert()
+        startCaptureInternal(mode: .regionCallback, saveDirectory: nil, delaySeconds: 0, hint: hint, callback: onSelected)
     }
 
     public func startCapture(
@@ -40,37 +105,56 @@ public final class ScreenshotOverlayController {
         saveDirectory: URL? = nil,
         delaySeconds: Int = 0
     ) {
-        guard !isCapturing else { return }
+        startCaptureInternal(mode: mode, saveDirectory: saveDirectory, delaySeconds: delaySeconds, hint: nil, callback: nil)
+    }
+
+    private func startCaptureInternal(
+        mode: ScreenshotCompletionMode,
+        saveDirectory: URL?,
+        delaySeconds: Int,
+        hint: String?,
+        callback: ((CapturedDisplay, CGRect) -> Void)?
+    ) {
+        // Cancel any stale delayed capture before starting a fresh one.
+        delayWorkItem?.cancel()
+        delayWorkItem = nil
+        clearOverlayWindows()
 
         if delaySeconds > 0 {
+            let sid = session.begin(mode: mode, saveDirectory: saveDirectory, hint: hint, onRegionSelected: callback)
             ToastHUD.show("\(delaySeconds) 秒后开始截屏…", duration: Double(min(delaySeconds, 2)))
-            DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(delaySeconds)) { [weak self] in
-                self?.startCapture(mode: mode, saveDirectory: saveDirectory, delaySeconds: 0)
+            let work = DispatchWorkItem { [weak self] in
+                guard let self = self, self.session.isCurrent(sessionID: sid) else { return }
+                self.delayWorkItem = nil
+                self.runCaptureForSession(sessionID: sid)
             }
+            delayWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(delaySeconds), execute: work)
             return
         }
 
-        isCapturing = true
-        currentSaveDirectory = saveDirectory
-        currentMode = mode
+        let sid = session.begin(mode: mode, saveDirectory: saveDirectory, hint: hint, onRegionSelected: callback)
+        runCaptureForSession(sessionID: sid)
+    }
 
-        // Hide our own transient popups if needed
+    private func runCaptureForSession(sessionID sid: UInt64) {
         Task { @MainActor in
             do {
                 let windowRects = ScreenCaptureEngine.visibleWindowRects()
                 let displays = try await ScreenCaptureEngine.captureAllDisplays()
+                guard self.session.isCurrent(sessionID: sid) else { return }
 
-                if mode == .fullScreenInstant {
-                    self.handleInstantFullScreen(displays: displays, saveDirectory: saveDirectory)
-                    self.isCapturing = false
+                if self.session.mode == .fullScreenInstant {
+                    let saveDir = self.session.saveDirectory
+                    self.session.end(sessionID: sid)
+                    self.handleInstantFullScreen(displays: displays, saveDirectory: saveDir)
                     return
                 }
 
-                self.presentOverlays(displays: displays, windowRects: windowRects)
+                self.presentOverlays(sessionID: sid, displays: displays, windowRects: windowRects)
             } catch {
-                self.isCapturing = false
-                self.regionCallback = nil
-                self.regionHint = nil
+                guard self.session.isCurrent(sessionID: sid) else { return }
+                self.endCaptureSession(sessionID: sid)
                 if case ScreenCaptureError.permissionDenied = error {
                     self.showPermissionAlert()
                 } else {
@@ -80,55 +164,54 @@ public final class ScreenshotOverlayController {
         }
     }
 
+    public func showPermissionAlertPublic() {
+        showPermissionAlert()
+    }
+
     private func handleInstantFullScreen(displays: [CapturedDisplay], saveDirectory: URL?) {
         let mouseLoc = NSEvent.mouseLocation
         let targetDisplay = displays.first { $0.screenFrame.contains(mouseLoc) } ?? displays.first
         guard let display = targetDisplay else { return }
 
-        let config = AppConfigStore.load().screenshot
-        ScreenCaptureEngine.playCaptureSound()
-        ScreenshotHistoryStore.shared.record(image: display.image)
-
-        if let dir = saveDirectory {
-            let fileURL = ScreenCaptureEngine.uniqueScreenshotURL(in: dir, format: config.defaultFormat)
-            do {
-                try ScreenCaptureEngine.writeImage(display.image, to: fileURL, format: config.defaultFormat)
-                ScreenCaptureEngine.copyImageToPasteboard(display.image)
-                ToastHUD.show("全屏截图已保存至 \(dir.lastPathComponent)/\(fileURL.lastPathComponent)")
-            } catch {
-                ToastHUD.show("保存失败：\(error.localizedDescription)")
-            }
-        } else {
-            ScreenCaptureEngine.copyImageToPasteboard(display.image)
-            ToastHUD.show("全屏截图已复制到剪贴板")
-        }
+        let intent: ScreenshotDeliveryIntent = saveDirectory.map { .finderFolderOverride($0) } ?? .defaultComplete
+        ScreenshotDeliveryService.shared.deliver(image: display.image, intent: intent)
     }
 
-    private func presentOverlays(displays: [CapturedDisplay], windowRects: [CGRect]) {
-        closeAllOverlays()
+    private func presentOverlays(sessionID sid: UInt64, displays: [CapturedDisplay], windowRects: [CGRect]) {
+        // ONLY destroy old windows — DO NOT end the current capture session or clear its callback/hint!
+        clearOverlayWindows()
+        guard session.isCurrent(sessionID: sid) else { return }
+
+        let mode = session.mode
+        let saveDir = session.saveDirectory
+        let hint = session.regionHint
 
         for display in displays {
-            let callback = regionCallback
-            let hint = regionHint
             let window = OverlayWindow(
+                sessionID: sid,
                 display: display,
                 windowRects: windowRects,
                 lastSelectionGlobalRect: lastSelectionGlobalRect,
-                saveDirectory: currentSaveDirectory,
-                mode: currentMode,
+                saveDirectory: saveDir,
+                mode: mode,
                 hintBanner: hint,
-                onRegionSelected: callback
-            ) { [weak self] selectedGlobalRect in
-                if let rect = selectedGlobalRect {
-                    self?.lastSelectionGlobalRect = rect
+                onRegionSelected: { [weak self] capturedDisplay, localRect in
+                    guard let self = self else { return }
+                    self.clearOverlayWindows()
+                    self.session.fireRegionCallbackOnce(sessionID: sid, display: capturedDisplay, rect: localRect)
+                },
+                onFinish: { [weak self] selectedGlobalRect in
+                    guard let self = self, self.session.isCurrent(sessionID: sid) else { return }
+                    if let rect = selectedGlobalRect {
+                        self.lastSelectionGlobalRect = rect
+                    }
+                    self.endCaptureSession(sessionID: sid)
                 }
-                self?.closeAllOverlays()
-            }
+            )
             windows.append(window)
             window.makeKeyAndOrderFront(nil)
         }
 
-        // Focus the window currently containing the mouse
         let mouseLoc = NSEvent.mouseLocation
         if let active = windows.first(where: { $0.frame.contains(mouseLoc) }) ?? windows.first {
             NSApp.activate(ignoringOtherApps: true)
@@ -136,15 +219,25 @@ public final class ScreenshotOverlayController {
         }
     }
 
-    public func closeAllOverlays() {
+    /// Destroys overlay windows WITHOUT clearing the active capture session state.
+    private func clearOverlayWindows() {
         for win in windows {
             win.orderOut(nil)
             win.close()
         }
         windows.removeAll()
-        isCapturing = false
-        regionCallback = nil
-        regionHint = nil
+    }
+
+    /// Ends the current capture session and destroys its windows.
+    public func endCaptureSession(sessionID: UInt64? = nil) {
+        delayWorkItem?.cancel()
+        delayWorkItem = nil
+        clearOverlayWindows()
+        session.end(sessionID: sessionID)
+    }
+
+    public func closeAllOverlays() {
+        endCaptureSession()
     }
 
     private func showPermissionAlert() {
@@ -178,16 +271,18 @@ private final class OverlayWindow: NSWindow {
     private let overlayView: OverlayCanvasView
 
     init(
+        sessionID: UInt64,
         display: CapturedDisplay,
         windowRects: [CGRect],
         lastSelectionGlobalRect: CGRect?,
         saveDirectory: URL?,
         mode: ScreenshotCompletionMode,
         hintBanner: String? = nil,
-        onRegionSelected: ((CapturedDisplay, CGRect) -> Void)? = nil,
+        onRegionSelected: @escaping (CapturedDisplay, CGRect) -> Void,
         onFinish: @escaping (CGRect?) -> Void
     ) {
         self.overlayView = OverlayCanvasView(
+            sessionID: sessionID,
             display: display,
             windowRects: windowRects,
             lastSelectionGlobalRect: lastSelectionGlobalRect,
@@ -233,16 +328,18 @@ private enum DragMode {
     case movingSelection(offset: CGPoint)
     case resizing(handle: SelectionHandle, originalRect: CGRect)
     case annotating
+    case movingAnnotation(startPoint: CGPoint, original: AnnotationItem)
 }
 
 private final class OverlayCanvasView: NSView {
+    private let sessionID: UInt64
     private let display: CapturedDisplay
     private let windowRects: [CGRect]
     private let lastSelectionGlobalRect: CGRect?
     private let saveDirectory: URL?
     private let mode: ScreenshotCompletionMode
     private let hintBanner: String?
-    private let onRegionSelected: ((CapturedDisplay, CGRect) -> Void)?
+    private let onRegionSelected: (CapturedDisplay, CGRect) -> Void
     private let onFinish: (CGRect?) -> Void
 
     private let document = AnnotationDocument()
@@ -250,30 +347,35 @@ private final class OverlayCanvasView: NSView {
     private let showMagnifier: Bool
 
     private var hoveredWindowLocalRect: CGRect?
-    private var selectionRect: CGRect? // AppKit local coordinates (origin bottom-left)
+    private var selectionRect: CGRect?
+    private var aspectPreset: AspectRatioPreset = .free
     private var mouseLocation: CGPoint = .zero
     private var dragMode: DragMode = .none
 
-    // Active annotation drawing (logical top-left relative to selectionRect)
+    // Annotations stored in selection logical top-left coordinates
     private var activeTool: AnnotationTool = .select
     private var activeColorHex: String = "#FF3B30"
-    private var activeLineWidth: CGFloat = 3.0
+    private var activeLineWidth: CGFloat = 3.5
+    private var selectedAnnotationID: UUID?
     private var activeDraftItem: AnnotationItem?
     private var inlineTextField: NSTextField?
     private var inlineTextOriginTopLeft: CGPoint = .zero
+    private var editingTextItemID: UUID?
 
     private let handleSize: CGFloat = 8.0
 
     init(
+        sessionID: UInt64,
         display: CapturedDisplay,
         windowRects: [CGRect],
         lastSelectionGlobalRect: CGRect?,
         saveDirectory: URL?,
         mode: ScreenshotCompletionMode,
-        hintBanner: String? = nil,
-        onRegionSelected: ((CapturedDisplay, CGRect) -> Void)? = nil,
+        hintBanner: String?,
+        onRegionSelected: @escaping (CapturedDisplay, CGRect) -> Void,
         onFinish: @escaping (CGRect?) -> Void
     ) {
+        self.sessionID = sessionID
         self.display = display
         self.windowRects = windowRects
         self.lastSelectionGlobalRect = lastSelectionGlobalRect
@@ -288,6 +390,9 @@ private final class OverlayCanvasView: NSView {
         wantsLayer = true
         toolbar.delegate = self
         toolbar.isHidden = true
+        toolbar.restoreLastPreferences()
+        activeColorHex = toolbar.selectedColorHex
+        activeLineWidth = toolbar.selectedLineWidth
         toolbar.selectTool(.select)
         addSubview(toolbar)
     }
@@ -316,10 +421,8 @@ private final class OverlayCanvasView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
 
-        // 1. Frozen desktop background
         ctx.draw(display.image, in: bounds)
 
-        // 2. Dark translucent dim overlay outside selection
         if let sel = selectionRect?.standardized, sel.width >= 1, sel.height >= 1 {
             ctx.saveGState()
             ctx.addRect(bounds)
@@ -328,7 +431,6 @@ private final class OverlayCanvasView: NSView {
             ctx.fillPath(using: .evenOdd)
             ctx.restoreGState()
 
-            // 3. Draw annotations clipped inside selectionRect (in top-left coordinates)
             let croppedBase = cropBaseImage(for: sel)
             ctx.saveGState()
             ctx.clip(to: sel)
@@ -338,16 +440,14 @@ private final class OverlayCanvasView: NSView {
             if let draft = activeDraftItem {
                 allItems.append(draft)
             }
-            AnnotationRenderer.draw(allItems, in: ctx, baseImage: croppedBase, canvasSize: sel.size)
+            AnnotationRenderer.draw(allItems, in: ctx, baseImage: croppedBase, canvasSize: sel.size, selectedID: selectedAnnotationID)
             ctx.restoreGState()
 
-            // 4. Crisp selection border
             ctx.saveGState()
             ctx.setStrokeColor(NSColor.systemBlue.cgColor)
             ctx.setLineWidth(1.5)
             ctx.stroke(sel)
 
-            // 5. Resize handles
             for handle in SelectionHandle.allCases {
                 let hr = handleRect(for: handle, in: sel)
                 ctx.setFillColor(NSColor.white.cgColor)
@@ -358,16 +458,13 @@ private final class OverlayCanvasView: NSView {
             }
             ctx.restoreGState()
 
-            // 6. Dimension pill above selection
-            drawDimensionPill(for: sel, in: ctx)
+            drawDimensionPill(for: sel, in: ctx, showHint: true)
         } else {
-            // Pre-selection dim
             ctx.saveGState()
             ctx.setFillColor(NSColor.black.withAlphaComponent(0.28).cgColor)
             ctx.fill(bounds)
             ctx.restoreGState()
 
-            // Auto-detected window highlight
             if let winRect = hoveredWindowLocalRect {
                 ctx.saveGState()
                 ctx.clip(to: winRect)
@@ -379,10 +476,9 @@ private final class OverlayCanvasView: NSView {
                 ctx.setLineWidth(2.5)
                 ctx.stroke(winRect.insetBy(dx: 1, dy: 1))
                 ctx.restoreGState()
-                drawDimensionPill(for: winRect, in: ctx)
+                drawDimensionPill(for: winRect, in: ctx, showHint: false)
             }
 
-            // Magnifier HUD
             if showMagnifier {
                 drawMagnifierHUD(at: mouseLocation, in: ctx)
             }
@@ -410,10 +506,12 @@ private final class OverlayCanvasView: NSView {
         }
     }
 
-    private func drawDimensionPill(for rect: CGRect, in ctx: CGContext) {
+    private func drawDimensionPill(for rect: CGRect, in ctx: CGContext, showHint: Bool) {
         let pxW = Int((rect.width * display.scale).rounded())
         let pxH = Int((rect.height * display.scale).rounded())
-        let label = "\(pxW) × \(pxH)"
+        let ratioTag = (aspectPreset == .free) ? "" : " · \(aspectPreset.rawValue)"
+        let hintTag = showHint ? "  (双击完成 · 方向键微调)" : ""
+        let label = "\(pxW) × \(pxH)\(ratioTag)\(hintTag)"
         let attrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium),
             .foregroundColor: NSColor.white,
@@ -452,11 +550,10 @@ private final class OverlayCanvasView: NSView {
         let panelRect = CGRect(x: ox, y: oy, width: size, height: totalHeight)
         let zoomRect = CGRect(x: ox, y: oy + infoHeight, width: size, height: size)
 
-        // Sample pixel at cursor
         let pxX = Int(max(0, min(CGFloat(display.image.width - 1), pt.x * display.scale)))
         let pxY = Int(max(0, min(CGFloat(display.image.height - 1), (bounds.height - pt.y) * display.scale)))
 
-        let patchRadius = 9 // 19x19 pixel grid zoomed
+        let patchRadius = 9
         let cropX = max(0, min(display.image.width - (patchRadius * 2 + 1), pxX - patchRadius))
         let cropY = max(0, min(display.image.height - (patchRadius * 2 + 1), pxY - patchRadius))
         let cropRect = CGRect(x: cropX, y: cropY, width: patchRadius * 2 + 1, height: patchRadius * 2 + 1)
@@ -474,7 +571,6 @@ private final class OverlayCanvasView: NSView {
             ctx.draw(patch, in: zoomRect)
         }
 
-        // Crosshair
         ctx.setStrokeColor(NSColor.systemCyan.withAlphaComponent(0.9).cgColor)
         ctx.setLineWidth(1.0)
         ctx.move(to: CGPoint(x: zoomRect.midX, y: zoomRect.minY))
@@ -483,7 +579,6 @@ private final class OverlayCanvasView: NSView {
         ctx.addLine(to: CGPoint(x: zoomRect.maxX, y: zoomRect.midY))
         ctx.strokePath()
 
-        // Pixel info text
         let rgb = ScreenCaptureEngine.samplePixelColor(in: display.image, pixelX: pxX, pixelY: pxY) ?? (0, 0, 0)
         let hexStr = String(format: "#%02X%02X%02X", rgb.r, rgb.g, rgb.b)
         let rgbStr = "\(rgb.r), \(rgb.g), \(rgb.b)"
@@ -534,7 +629,19 @@ private final class OverlayCanvasView: NSView {
         mouseLocation = pt
 
         if let sel = selectionRect?.standardized {
-            // Check resize handles first
+            // Double-click inside selection in select mode completes capture immediately (⌥A -> drag -> double click -> ⌘V)
+            if event.clickCount == 2 && sel.contains(pt) && activeTool == .select {
+                let topLeft = toSelectionTopLeft(pt, in: sel)
+                if let hit = document.topHitItem(at: topLeft, tolerance: 10), hit.tool == .text {
+                    selectedAnnotationID = hit.id
+                    editingTextItemID = hit.id
+                    showInlineTextField(at: pt, topLeftOrigin: hit.startPoint, initialText: hit.text)
+                    return
+                }
+                deliverAndFinish(intent: saveDirectory.map { .finderFolderOverride($0) } ?? .defaultComplete)
+                return
+            }
+
             if let handle = hitTestHandle(at: pt, in: sel) {
                 dragMode = .resizing(handle: handle, originalRect: sel)
                 return
@@ -542,15 +649,26 @@ private final class OverlayCanvasView: NSView {
 
             if sel.contains(pt) {
                 if activeTool == .select {
-                    dragMode = .movingSelection(offset: CGPoint(x: pt.x - sel.minX, y: pt.y - sel.minY))
+                    let topLeft = toSelectionTopLeft(pt, in: sel)
+                    if let hit = document.topHitItem(at: topLeft, tolerance: 10) {
+                        selectedAnnotationID = hit.id
+                        document.beginSnapshot()
+                        dragMode = .movingAnnotation(startPoint: topLeft, original: hit)
+                        needsDisplay = true
+                    } else {
+                        selectedAnnotationID = nil
+                        dragMode = .movingSelection(offset: CGPoint(x: pt.x - sel.minX, y: pt.y - sel.minY))
+                        needsDisplay = true
+                    }
                 } else {
+                    selectedAnnotationID = nil
                     beginAnnotation(at: pt, inside: sel)
                 }
                 return
             }
 
-            // Clicked outside current selection -> start a fresh selection
             document.clear()
+            selectedAnnotationID = nil
             updateToolbarUndoRedo()
             activeTool = .select
             toolbar.selectTool(.select)
@@ -561,7 +679,6 @@ private final class OverlayCanvasView: NSView {
             return
         }
 
-        // First click: begin drag selection (if mouseUp without dragging, select hovered window)
         dragMode = .selecting(anchor: pt)
     }
 
@@ -574,12 +691,17 @@ private final class OverlayCanvasView: NSView {
             break
 
         case .selecting(let anchor):
-            let rect = CGRect(
+            var rect = CGRect(
                 x: min(anchor.x, pt.x),
                 y: min(anchor.y, pt.y),
                 width: abs(pt.x - anchor.x),
                 height: abs(pt.y - anchor.y)
             )
+            if let ratio = aspectPreset.ratio, rect.width >= 4 {
+                let targetH = rect.width / ratio
+                let originY = pt.y >= anchor.y ? anchor.y : anchor.y - targetH
+                rect = CGRect(x: rect.minX, y: originY, width: rect.width, height: targetH).intersection(bounds)
+            }
             selectionRect = rect
             toolbar.isHidden = true
             needsDisplay = true
@@ -598,11 +720,24 @@ private final class OverlayCanvasView: NSView {
             positionToolbar()
             needsDisplay = true
 
+        case .movingAnnotation(let startPt, var orig):
+            guard let sel = selectionRect?.standardized else { break }
+            let cur = toSelectionTopLeft(pt, in: sel)
+            orig.translate(dx: cur.x - startPt.x, dy: cur.y - startPt.y)
+            document.updateInPlace(orig)
+            needsDisplay = true
+
         case .annotating:
             guard let sel = selectionRect?.standardized else { break }
             let local = toSelectionTopLeft(pt, in: sel)
             if var draft = activeDraftItem {
-                draft.endPoint = local
+                let constrained = AnnotationGeometry.constrainEndPoint(
+                    start: draft.startPoint,
+                    end: local,
+                    tool: draft.tool,
+                    shiftHeld: event.modifierFlags.contains(.shift)
+                )
+                draft.endPoint = constrained
                 if draft.tool == .freehand || draft.tool == .highlighter {
                     draft.points.append(local)
                 }
@@ -631,18 +766,7 @@ private final class OverlayCanvasView: NSView {
                     return
                 }
                 if mode == .regionCallback {
-                    let cb = onRegionSelected
-                    let disp = display
-                    let globalRect = CGRect(
-                        x: sel.minX + disp.screenFrame.minX,
-                        y: sel.minY + disp.screenFrame.minY,
-                        width: sel.width,
-                        height: sel.height
-                    )
-                    onFinish(globalRect)
-                    DispatchQueue.main.async {
-                        cb?(disp, sel)
-                    }
+                    onRegionSelected(display, sel)
                     return
                 }
                 showAndPositionToolbar()
@@ -658,6 +782,9 @@ private final class OverlayCanvasView: NSView {
                 showAndPositionToolbar()
             }
             needsDisplay = true
+
+        case .movingAnnotation:
+            updateToolbarUndoRedo()
 
         case .annotating:
             if let draft = activeDraftItem {
@@ -677,7 +804,6 @@ private final class OverlayCanvasView: NSView {
     }
 
     override func rightMouseDown(with event: NSEvent) {
-        // Right click cancels current screenshot cleanly
         onFinish(nil)
     }
 
@@ -691,6 +817,7 @@ private final class OverlayCanvasView: NSView {
             if inlineTextField != nil {
                 inlineTextField?.removeFromSuperview()
                 inlineTextField = nil
+                editingTextItemID = nil
                 return
             }
             onFinish(nil)
@@ -699,38 +826,76 @@ private final class OverlayCanvasView: NSView {
 
         if event.keyCode == 36 || event.keyCode == 76 { // Return / Enter
             if selectionRect != nil {
-                confirmCopyAndFinish()
+                let intent: ScreenshotDeliveryIntent = saveDirectory.map { .finderFolderOverride($0) } ?? .defaultComplete
+                deliverAndFinish(intent: intent)
             }
+            return
+        }
+
+        // Delete selected annotation
+        if (event.keyCode == 51 || event.keyCode == 117), let sid = selectedAnnotationID {
+            if document.remove(id: sid) {
+                selectedAnnotationID = nil
+                updateToolbarUndoRedo()
+                needsDisplay = true
+            }
+            return
+        }
+
+        // Arrow key pixel-precise selection nudge (1 native pixel, Shift = 10 pixels)
+        if let sel = selectionRect?.standardized, [123, 124, 125, 126].contains(event.keyCode) {
+            let stepPx: CGFloat = flags.contains(.shift) ? 10.0 : 1.0
+            let stepPt = stepPx / max(1.0, display.scale)
+            var next = sel
+            switch event.keyCode {
+            case 123: next.origin.x -= stepPt
+            case 124: next.origin.x += stepPt
+            case 125: next.origin.y -= stepPt
+            case 126: next.origin.y += stepPt
+            default: break
+            }
+            next.origin.x = max(0, min(bounds.width - next.width, next.origin.x))
+            next.origin.y = max(0, min(bounds.height - next.height, next.origin.y))
+            selectionRect = next
+            positionToolbar()
+            needsDisplay = true
             return
         }
 
         if flags.contains(.command) {
             if chars == "z" {
                 if flags.contains(.shift) {
-                    if document.redo() {
-                        updateToolbarUndoRedo()
-                        needsDisplay = true
-                    }
+                    if document.redo() { updateToolbarUndoRedo(); needsDisplay = true }
                 } else {
-                    if document.undo() {
-                        updateToolbarUndoRedo()
-                        needsDisplay = true
-                    }
+                    if document.undo() { updateToolbarUndoRedo(); needsDisplay = true }
                 }
                 return
             }
             if chars == "c", selectionRect != nil {
-                confirmCopyAndFinish()
+                deliverAndFinish(intent: .explicitCopyOnly)
                 return
             }
             if chars == "s", selectionRect != nil {
-                saveAndFinish()
+                deliverAndFinish(intent: .explicitSaveAs)
                 return
             }
             if chars == "p", selectionRect != nil {
-                pinAndFinish()
+                deliverAndFinish(intent: .pinOnly)
                 return
             }
+        }
+
+        // Ratio lock number keys (0=Free, 1=1:1, 2=4:3, 3=16:9, 4=9:16)
+        if let preset = ratioPreset(forKey: chars) {
+            aspectPreset = preset
+            if let sel = selectionRect?.standardized, let ratio = preset.ratio {
+                let newH = min(bounds.height - sel.minY, sel.width / ratio)
+                selectionRect = CGRect(x: sel.minX, y: sel.minY, width: sel.width, height: max(12, newH))
+                positionToolbar()
+            }
+            ToastHUD.show("选区比例：\(preset.rawValue)")
+            needsDisplay = true
+            return
         }
 
         // Pre-selection quick keys
@@ -739,29 +904,19 @@ private final class OverlayCanvasView: NSView {
             let pxY = Int(max(0, min(CGFloat(display.image.height - 1), (bounds.height - mouseLocation.y) * display.scale)))
             if chars == "h", let rgb = ScreenCaptureEngine.samplePixelColor(in: display.image, pixelX: pxX, pixelY: pxY) {
                 let hex = String(format: "#%02X%02X%02X", rgb.r, rgb.g, rgb.b)
-                let pb = NSPasteboard.general
-                pb.clearContents()
-                pb.setString(hex, forType: .string)
+                let pb = NSPasteboard.general; pb.clearContents(); pb.setString(hex, forType: .string)
                 ToastHUD.show("已复制 HEX：\(hex)")
                 return
             }
             if chars == "r", let rgb = ScreenCaptureEngine.samplePixelColor(in: display.image, pixelX: pxX, pixelY: pxY) {
                 let rgbStr = "rgb(\(rgb.r), \(rgb.g), \(rgb.b))"
-                let pb = NSPasteboard.general
-                pb.clearContents()
-                pb.setString(rgbStr, forType: .string)
+                let pb = NSPasteboard.general; pb.clearContents(); pb.setString(rgbStr, forType: .string)
                 ToastHUD.show("已复制 RGB：\(rgbStr)")
                 return
             }
             if chars == "f" {
                 if mode == .regionCallback {
-                    let cb = onRegionSelected
-                    let disp = display
-                    let fullSel = bounds
-                    onFinish(disp.screenFrame)
-                    DispatchQueue.main.async {
-                        cb?(disp, fullSel)
-                    }
+                    onRegionSelected(display, bounds)
                     return
                 }
                 selectionRect = bounds
@@ -786,6 +941,17 @@ private final class OverlayCanvasView: NSView {
         }
     }
 
+    private func ratioPreset(forKey key: String) -> AspectRatioPreset? {
+        switch key {
+        case "0": return .free
+        case "1": return .square
+        case "2": return .r4x3
+        case "3": return .r16x9
+        case "4": return .r9x16
+        default: return nil
+        }
+    }
+
     // MARK: - Annotation Helpers
 
     private func beginAnnotation(at pt: CGPoint, inside sel: CGRect) {
@@ -806,7 +972,8 @@ private final class OverlayCanvasView: NSView {
             updateToolbarUndoRedo()
             needsDisplay = true
         case .text:
-            showInlineTextField(at: pt, topLeftOrigin: local)
+            editingTextItemID = nil
+            showInlineTextField(at: pt, topLeftOrigin: local, initialText: "")
         default:
             activeDraftItem = AnnotationItem(
                 tool: activeTool,
@@ -824,7 +991,7 @@ private final class OverlayCanvasView: NSView {
         switch item.tool {
         case .freehand, .highlighter:
             return item.points.count >= 2
-        case .rectangle, .ellipse, .mosaic:
+        case .rectangle, .dashedRectangle, .ellipse, .mosaic, .blur, .solidRedact:
             return item.boundingRect.width >= 3 && item.boundingRect.height >= 3
         case .line, .arrow:
             return hypot(item.endPoint.x - item.startPoint.x, item.endPoint.y - item.startPoint.y) >= 4
@@ -833,11 +1000,12 @@ private final class OverlayCanvasView: NSView {
         }
     }
 
-    private func showInlineTextField(at appKitPoint: CGPoint, topLeftOrigin: CGPoint) {
+    private func showInlineTextField(at appKitPoint: CGPoint, topLeftOrigin: CGPoint, initialText: String) {
         commitInlineTextIfNeeded()
         inlineTextOriginTopLeft = topLeftOrigin
 
         let field = NSTextField(frame: NSRect(x: appKitPoint.x, y: appKitPoint.y - 28, width: 220, height: 30))
+        field.stringValue = initialText
         field.font = .systemFont(ofSize: max(15, activeLineWidth * 5), weight: .semibold)
         field.textColor = AnnotationPalette.nsColor(hex: activeColorHex)
         field.backgroundColor = NSColor.black.withAlphaComponent(0.35)
@@ -863,7 +1031,14 @@ private final class OverlayCanvasView: NSView {
         let text = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         field.removeFromSuperview()
         inlineTextField = nil
-        if !text.isEmpty {
+        let editID = editingTextItemID
+        editingTextItemID = nil
+
+        guard !text.isEmpty else { return }
+        if let id = editID, var existing = document.items.first(where: { $0.id == id }) {
+            existing.text = text
+            document.replace(existing)
+        } else {
             let item = AnnotationItem(
                 tool: .text,
                 startPoint: inlineTextOriginTopLeft,
@@ -874,9 +1049,9 @@ private final class OverlayCanvasView: NSView {
                 fontSize: max(15, activeLineWidth * 5)
             )
             document.push(item)
-            updateToolbarUndoRedo()
-            needsDisplay = true
         }
+        updateToolbarUndoRedo()
+        needsDisplay = true
     }
 
     private func updateToolbarUndoRedo() {
@@ -954,11 +1129,7 @@ private final class OverlayCanvasView: NSView {
             if hitTestHandle(at: pt, in: sel) != nil {
                 NSCursor.crosshair.set()
             } else if sel.contains(pt) {
-                if activeTool == .select {
-                    NSCursor.openHand.set()
-                } else {
-                    NSCursor.crosshair.set()
-                }
+                NSCursor.openHand.set()
             } else {
                 NSCursor.crosshair.set()
             }
@@ -998,7 +1169,7 @@ private final class OverlayCanvasView: NSView {
         return display.image.cropping(to: crop)
     }
 
-    private func renderSelectedResult() -> (image: CGImage, globalRect: CGRect)? {
+    private func renderSelectedResultStrict() -> (image: CGImage, globalRect: CGRect)? {
         commitInlineTextIfNeeded()
         guard let sel = selectionRect?.standardized,
               sel.width >= 2, sel.height >= 2,
@@ -1006,97 +1177,41 @@ private final class OverlayCanvasView: NSView {
         else {
             return nil
         }
-        let finalImg = AnnotationRenderer.renderFinalImage(
-            baseImage: base,
-            annotations: document.items,
-            logicalSize: sel.size
-        )
-        let globalRect = CGRect(
-            x: sel.minX + display.screenFrame.minX,
-            y: sel.minY + display.screenFrame.minY,
-            width: sel.width,
-            height: sel.height
-        )
-        return (finalImg, globalRect)
+        do {
+            let finalImg = try AnnotationRenderer.renderFinalImageStrict(
+                baseImage: base,
+                annotations: document.items,
+                logicalSize: sel.size
+            )
+            let globalRect = CGRect(
+                x: sel.minX + display.screenFrame.minX,
+                y: sel.minY + display.screenFrame.minY,
+                width: sel.width,
+                height: sel.height
+            )
+            return (finalImg, globalRect)
+        } catch {
+            ToastHUD.show(error.localizedDescription, duration: 3.0)
+            return nil
+        }
     }
 
-    // MARK: - Actions
+    // MARK: - Unified Delivery Actions
 
-    private func confirmCopyAndFinish() {
-        guard let result = renderSelectedResult() else { return }
-        ScreenCaptureEngine.copyImageToPasteboard(result.image)
-        ScreenCaptureEngine.playCaptureSound()
-        ScreenshotHistoryStore.shared.record(image: result.image)
-        onFinish(result.globalRect)
-        ToastHUD.show("已复制到剪贴板")
-    }
-
-    private func pinAndFinish() {
-        guard let result = renderSelectedResult() else { return }
-        ScreenCaptureEngine.playCaptureSound()
-        ScreenshotHistoryStore.shared.record(image: result.image)
-        let globalRect = result.globalRect
+    private func deliverAndFinish(intent: ScreenshotDeliveryIntent) {
+        guard let result = renderSelectedResultStrict() else { return }
         let img = result.image
+        let globalRect = result.globalRect
         onFinish(globalRect)
-        PinWindowManager.shared.pin(cgImage: img, near: globalRect)
+        ScreenshotDeliveryService.shared.deliver(image: img, intent: intent, near: globalRect)
     }
 
     private func performOCRAndFinish() {
-        guard let result = renderSelectedResult() else { return }
-        ScreenCaptureEngine.playCaptureSound()
+        guard let result = renderSelectedResultStrict() else { return }
         let img = result.image
         onFinish(result.globalRect)
-        OCRResultWindowController.present(cgImage: img)
-    }
-
-    private func saveAndFinish() {
-        guard let result = renderSelectedResult() else { return }
-        let config = AppConfigStore.load().screenshot
-        ScreenCaptureEngine.playCaptureSound()
-        ScreenshotHistoryStore.shared.record(image: result.image)
-
-        // If invoked from Finder folder right-click, save directly into that folder!
-        if let dir = saveDirectory {
-            let url = ScreenCaptureEngine.uniqueScreenshotURL(in: dir, format: config.defaultFormat)
-            do {
-                try ScreenCaptureEngine.writeImage(result.image, to: url, format: config.defaultFormat)
-                if config.autoCopyToClipboard {
-                    ScreenCaptureEngine.copyImageToPasteboard(result.image)
-                }
-                onFinish(result.globalRect)
-                ToastHUD.show("已保存至 \(dir.lastPathComponent)/\(url.lastPathComponent)")
-            } catch {
-                onFinish(result.globalRect)
-                ToastHUD.show("保存失败：\(error.localizedDescription)")
-            }
-            return
-        }
-
-        // Otherwise open NSSavePanel after closing overlay
-        let img = result.image
-        let globalRect = result.globalRect
-        onFinish(globalRect)
-
-        DispatchQueue.main.async {
-            let panel = NSSavePanel()
-            let defaultDir = URL(fileURLWithPath: AppConfigStore.expandTilde(config.saveDirectory))
-            panel.directoryURL = defaultDir
-            panel.nameFieldStringValue = ScreenCaptureEngine.uniqueScreenshotURL(in: defaultDir, format: config.defaultFormat).lastPathComponent
-            panel.canCreateDirectories = true
-            NSApp.activate(ignoringOtherApps: true)
-            if panel.runModal() == .OK, let url = panel.url {
-                let fmt: ScreenshotFormat = url.pathExtension.lowercased() == "jpg" || url.pathExtension.lowercased() == "jpeg" ? .jpg : .png
-                do {
-                    try ScreenCaptureEngine.writeImage(img, to: url, format: fmt)
-                    if config.autoCopyToClipboard {
-                        ScreenCaptureEngine.copyImageToPasteboard(img)
-                    }
-                    ToastHUD.show("已保存：\(url.lastPathComponent)")
-                } catch {
-                    ToastHUD.show("保存失败：\(error.localizedDescription)")
-                }
-            }
-        }
+        // OCR extraction never creates screenshot history or auto-saves image files.
+        OCRResultWindowController.handleOCRRequest(cgImage: img)
     }
 }
 
@@ -1106,33 +1221,38 @@ extension OverlayCanvasView: ScreenshotToolbarDelegate {
     func toolbar(_ toolbar: ScreenshotToolbarView, didSelectTool tool: AnnotationTool) {
         commitInlineTextIfNeeded()
         activeTool = tool
-        if let sel = selectionRect {
-            updateCursor(at: mouseLocation)
-            _ = sel
-        }
+        if tool != .select { selectedAnnotationID = nil; needsDisplay = true }
+        updateCursor(at: mouseLocation)
     }
 
     func toolbar(_ toolbar: ScreenshotToolbarView, didSelectColor hex: String) {
         activeColorHex = hex
         inlineTextField?.textColor = AnnotationPalette.nsColor(hex: hex)
+        if let sid = selectedAnnotationID, var item = document.items.first(where: { $0.id == sid }) {
+            item.colorHex = hex
+            document.replace(item)
+            updateToolbarUndoRedo()
+            needsDisplay = true
+        }
     }
 
     func toolbar(_ toolbar: ScreenshotToolbarView, didSelectLineWidth width: CGFloat) {
         activeLineWidth = width
+        if let sid = selectedAnnotationID, var item = document.items.first(where: { $0.id == sid }) {
+            item.lineWidth = width
+            if item.tool == .text { item.fontSize = max(15, width * 5) }
+            document.replace(item)
+            updateToolbarUndoRedo()
+            needsDisplay = true
+        }
     }
 
     func toolbarDidUndo(_ toolbar: ScreenshotToolbarView) {
-        if document.undo() {
-            updateToolbarUndoRedo()
-            needsDisplay = true
-        }
+        if document.undo() { updateToolbarUndoRedo(); needsDisplay = true }
     }
 
     func toolbarDidRedo(_ toolbar: ScreenshotToolbarView) {
-        if document.redo() {
-            updateToolbarUndoRedo()
-            needsDisplay = true
-        }
+        if document.redo() { updateToolbarUndoRedo(); needsDisplay = true }
     }
 
     func toolbarDidTriggerOCR(_ toolbar: ScreenshotToolbarView) {
@@ -1140,11 +1260,11 @@ extension OverlayCanvasView: ScreenshotToolbarDelegate {
     }
 
     func toolbarDidTriggerPin(_ toolbar: ScreenshotToolbarView) {
-        pinAndFinish()
+        deliverAndFinish(intent: .pinOnly)
     }
 
     func toolbarDidTriggerSave(_ toolbar: ScreenshotToolbarView) {
-        saveAndFinish()
+        deliverAndFinish(intent: .explicitSaveAs)
     }
 
     func toolbarDidCancel(_ toolbar: ScreenshotToolbarView) {
@@ -1152,6 +1272,7 @@ extension OverlayCanvasView: ScreenshotToolbarDelegate {
     }
 
     func toolbarDidConfirm(_ toolbar: ScreenshotToolbarView) {
-        confirmCopyAndFinish()
+        let intent: ScreenshotDeliveryIntent = saveDirectory.map { .finderFolderOverride($0) } ?? .defaultComplete
+        deliverAndFinish(intent: intent)
     }
 }

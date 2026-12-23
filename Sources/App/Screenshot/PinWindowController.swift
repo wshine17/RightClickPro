@@ -4,16 +4,22 @@ import CoreGraphics
 public final class PinWindowManager {
     public static let shared = PinWindowManager()
     private var controllers: [PinWindowController] = []
+    public private(set) var areAllHidden: Bool = false
 
     private init() {}
+
+    public var count: Int { controllers.count }
+    public var hasClickThroughPins: Bool { controllers.contains { $0.isClickThrough } }
 
     public func pin(cgImage: CGImage, near rect: CGRect? = nil) {
         let controller = PinWindowController(cgImage: cgImage, near: rect) { [weak self] closed in
             self?.controllers.removeAll { $0 === closed }
         }
         controllers.append(controller)
-        controller.showWindow(nil)
-        controller.window?.makeKeyAndOrderFront(nil)
+        if !areAllHidden {
+            controller.showWindow(nil)
+            controller.window?.makeKeyAndOrderFront(nil)
+        }
     }
 
     public func pinFromPasteboard() -> Bool {
@@ -42,21 +48,46 @@ public final class PinWindowManager {
         return true
     }
 
+    public func toggleHideAll() {
+        areAllHidden.toggle()
+        for c in controllers {
+            if areAllHidden {
+                c.window?.orderOut(nil)
+            } else {
+                c.showWindow(nil)
+            }
+        }
+        ToastHUD.show(areAllHidden ? "已临时隐藏全部贴图" : "已恢复显示全部贴图")
+    }
+
+    public func disableClickThroughOnAll() {
+        var restored = 0
+        for c in controllers where c.isClickThrough {
+            c.setClickThrough(false)
+            restored += 1
+        }
+        ToastHUD.show(restored > 0 ? "已关闭 \(restored) 张贴图的鼠标穿透" : "当前没有开启穿透的贴图")
+    }
+
     public func closeAll() {
         let copy = controllers
         for c in copy {
             c.close()
         }
         controllers.removeAll()
+        areAllHidden = false
     }
 }
 
 public final class PinWindowController: NSWindowController {
-    private let cgImage: CGImage
-    private let originalSize: CGSize
+    private var cgImage: CGImage
+    private var originalSize: CGSize
     private let onClose: (PinWindowController) -> Void
     private var scaleFactor: CGFloat = 1.0
     private var pinView: PinContentView!
+
+    public private(set) var isLockedPosition: Bool = false
+    public private(set) var isClickThrough: Bool = false
 
     public init(cgImage: CGImage, near rect: CGRect?, onClose: @escaping (PinWindowController) -> Void) {
         self.cgImage = cgImage
@@ -67,7 +98,6 @@ public final class PinWindowController: NSWindowController {
             width: CGFloat(cgImage.width) / screenScale,
             height: CGFloat(cgImage.height) / screenScale
         )
-        // Ensure reasonable initial bounds
         if let screen = NSScreen.main {
             let maxW = screen.visibleFrame.width * 0.72
             let maxH = screen.visibleFrame.height * 0.72
@@ -125,6 +155,93 @@ public final class PinWindowController: NSWindowController {
         onClose(self)
     }
 
+    func toggleLockPosition() {
+        isLockedPosition.toggle()
+        window?.isMovableByWindowBackground = !isLockedPosition
+        pinView.showHUD(text: isLockedPosition ? "已锁定位置" : "已解锁位置")
+    }
+
+    func setClickThrough(_ enabled: Bool) {
+        isClickThrough = enabled
+        window?.ignoresMouseEvents = enabled
+        if enabled {
+            ToastHUD.show("已开启鼠标穿透（可从菜单栏「贴图」恢复）", duration: 2.8)
+        } else {
+            pinView.showHUD(text: "已关闭穿透")
+        }
+    }
+
+    func rotate(clockwise: Bool) {
+        guard let rotated = transformImage(cgImage, clockwise: clockwise, flipHorizontal: false) else { return }
+        applyTransformedImage(rotated, swapDimensions: true, label: clockwise ? "顺时针 90°" : "逆时针 90°")
+    }
+
+    func flipHorizontal() {
+        guard let flipped = transformImage(cgImage, clockwise: nil, flipHorizontal: true) else { return }
+        applyTransformedImage(flipped, swapDimensions: false, label: "已水平翻转")
+    }
+
+    private func applyTransformedImage(_ newImage: CGImage, swapDimensions: Bool, label: String) {
+        self.cgImage = newImage
+        pinView.updateImage(newImage)
+        if swapDimensions {
+            originalSize = CGSize(width: originalSize.height, height: originalSize.width)
+            if let win = window {
+                let old = win.frame
+                let newSize = CGSize(width: old.height, height: old.width)
+                win.setFrame(CGRect(x: old.midX - newSize.width / 2, y: old.midY - newSize.height / 2, width: newSize.width, height: newSize.height), display: true)
+            }
+        }
+        pinView.showHUD(text: label)
+    }
+
+    private func transformImage(_ image: CGImage, clockwise: Bool?, flipHorizontal: Bool) -> CGImage? {
+        let w = image.width
+        let h = image.height
+        let outW = (clockwise != nil) ? h : w
+        let outH = (clockwise != nil) ? w : h
+        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: outW,
+            height: outH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+        if flipHorizontal {
+            ctx.translateBy(x: CGFloat(outW), y: 0)
+            ctx.scaleBy(x: -1, y: 1)
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        } else if let cw = clockwise {
+            ctx.translateBy(x: CGFloat(outW) / 2, y: CGFloat(outH) / 2)
+            ctx.rotate(by: cw ? -CGFloat.pi / 2 : CGFloat.pi / 2)
+            ctx.draw(image, in: CGRect(x: -CGFloat(w) / 2, y: -CGFloat(h) / 2, width: CGFloat(w), height: CGFloat(h)))
+        }
+        return ctx.makeImage()
+    }
+
+    func snapToNearestEdgeIfNeeded() {
+        guard AppConfigStore.load().pin.snapToScreenEdges, let win = window else { return }
+        let frame = win.frame
+        guard let screen = NSScreen.screens.first(where: { $0.frame.intersects(frame) }) ?? NSScreen.main else { return }
+        let visible = screen.visibleFrame
+        let threshold: CGFloat = 14
+        var origin = frame.origin
+
+        if abs(frame.minX - visible.minX) <= threshold { origin.x = visible.minX }
+        if abs(frame.maxX - visible.maxX) <= threshold { origin.x = visible.maxX - frame.width }
+        if abs(frame.minY - visible.minY) <= threshold { origin.y = visible.minY }
+        if abs(frame.maxY - visible.maxY) <= threshold { origin.y = visible.maxY - frame.height }
+
+        if origin != frame.origin {
+            win.setFrameOrigin(origin)
+        }
+    }
+
     func adjustScale(by delta: CGFloat) {
         guard let window = window else { return }
         let newScale = max(0.25, min(2.5, scaleFactor + delta))
@@ -174,22 +291,7 @@ public final class PinWindowController: NSWindowController {
     }
 
     func saveImage() {
-        let panel = NSSavePanel()
-        let config = AppConfigStore.load().screenshot
-        let defaultDir = URL(fileURLWithPath: AppConfigStore.expandTilde(config.saveDirectory))
-        panel.directoryURL = defaultDir
-        panel.nameFieldStringValue = ScreenCaptureEngine.uniqueScreenshotURL(in: defaultDir, format: .png).lastPathComponent
-        panel.canCreateDirectories = true
-        NSApp.activate(ignoringOtherApps: true)
-        if panel.runModal() == .OK, let url = panel.url {
-            let fmt: ScreenshotFormat = (url.pathExtension.lowercased() == "jpg" || url.pathExtension.lowercased() == "jpeg") ? .jpg : .png
-            do {
-                try ScreenCaptureEngine.writeImage(cgImage, to: url, format: fmt)
-                ToastHUD.show("已保存：\(url.lastPathComponent)")
-            } catch {
-                ToastHUD.show("保存失败：\(error.localizedDescription)")
-            }
-        }
+        ScreenshotDeliveryService.shared.deliver(image: cgImage, intent: .explicitSaveAs)
     }
 
     func openAnnotator() {
@@ -197,7 +299,7 @@ public final class PinWindowController: NSWindowController {
     }
 
     func runOCR() {
-        OCRResultWindowController.present(cgImage: cgImage)
+        OCRResultWindowController.handleOCRRequest(cgImage: cgImage)
     }
 }
 
@@ -207,7 +309,7 @@ private final class PinPanel: NSPanel {
 
 private final class PinContentView: NSView {
     weak var owner: PinWindowController?
-    private let cgImage: CGImage
+    private var cgImage: CGImage
     private let rounded: Bool
     private let doubleClickToClose: Bool
     private var hudLabel: NSTextField?
@@ -232,6 +334,11 @@ private final class PinContentView: NSView {
 
     override var acceptsFirstResponder: Bool { true }
 
+    func updateImage(_ img: CGImage) {
+        self.cgImage = img
+        needsDisplay = true
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         ctx.draw(cgImage, in: bounds)
@@ -242,7 +349,9 @@ private final class PinContentView: NSView {
             owner?.close()
             return
         }
+        guard owner?.isLockedPosition != true else { return }
         window?.performDrag(with: event)
+        owner?.snapToNearestEdgeIfNeeded()
     }
 
     override func scrollWheel(with event: NSEvent) {
@@ -255,20 +364,11 @@ private final class PinContentView: NSView {
     }
 
     override func keyDown(with event: NSEvent) {
-        if event.keyCode == 53 { // Esc
-            owner?.close()
-            return
-        }
+        if event.keyCode == 53 { owner?.close(); return }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
-        if flags.contains(.command) && chars == "c" {
-            owner?.copyImage()
-            return
-        }
-        if flags.contains(.command) && chars == "s" {
-            owner?.saveImage()
-            return
-        }
+        if flags.contains(.command) && chars == "c" { owner?.copyImage(); return }
+        if flags.contains(.command) && chars == "s" { owner?.saveImage(); return }
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
@@ -277,27 +377,39 @@ private final class PinContentView: NSView {
         menu.addItem(makeItem("另存为…", key: "s") { [weak self] in self?.owner?.saveImage() })
         menu.addItem(.separator())
         menu.addItem(makeItem("打开标注编辑") { [weak self] in self?.owner?.openAnnotator() })
-        menu.addItem(makeItem("OCR 识别文字") { [weak self] in self?.owner?.runOCR() })
+        menu.addItem(makeItem("OCR 识别文字 / 二维码") { [weak self] in self?.owner?.runOCR() })
         menu.addItem(.separator())
+
+        let lockTitle = (owner?.isLockedPosition == true) ? "解锁位置" : "锁定位置"
+        menu.addItem(makeItem(lockTitle) { [weak self] in self?.owner?.toggleLockPosition() })
+        menu.addItem(makeItem("开启鼠标穿透（可从菜单栏恢复）") { [weak self] in self?.owner?.setClickThrough(true) })
+
+        let transformMenu = NSMenu(title: "旋转 / 翻转")
+        transformMenu.addItem(makeItem("顺时针旋转 90°") { [weak self] in self?.owner?.rotate(clockwise: true) })
+        transformMenu.addItem(makeItem("逆时针旋转 90°") { [weak self] in self?.owner?.rotate(clockwise: false) })
+        transformMenu.addItem(makeItem("水平翻转") { [weak self] in self?.owner?.flipHorizontal() })
+        let transformItem = NSMenuItem(title: "旋转 / 翻转", action: nil, keyEquivalent: "")
+        transformItem.submenu = transformMenu
+        menu.addItem(transformItem)
 
         let opacityMenu = NSMenu(title: "透明度")
         for val in [100, 75, 50, 30] {
-            let item = makeItem("\(val)%") { [weak self] in self?.owner?.setOpacity(CGFloat(val) / 100.0) }
-            opacityMenu.addItem(item)
+            opacityMenu.addItem(makeItem("\(val)%") { [weak self] in self?.owner?.setOpacity(CGFloat(val) / 100.0) })
         }
         let opacityItem = NSMenuItem(title: "透明度", action: nil, keyEquivalent: "")
         opacityItem.submenu = opacityMenu
         menu.addItem(opacityItem)
 
-        menu.addItem(makeItem("重置原始大小") { [weak self] in self?.owner?.resetSize() })
+        menu.addItem(makeItem("恢复原始大小") { [weak self] in self?.owner?.resetSize() })
         menu.addItem(.separator())
-        menu.addItem(makeItem("关闭贴图", key: "w") { [weak self] in self?.owner?.close() })
+        menu.addItem(makeItem("隐藏全部贴图") { PinWindowManager.shared.toggleHideAll() })
+        menu.addItem(makeItem("关闭全部贴图") { PinWindowManager.shared.closeAll() })
+        menu.addItem(makeItem("关闭当前贴图", key: "w") { [weak self] in self?.owner?.close() })
         return menu
     }
 
     private func makeItem(_ title: String, key: String = "", handler: @escaping () -> Void) -> NSMenuItem {
-        let item = BlockMenuItem(title: title, keyEquivalent: key, handler: handler)
-        return item
+        BlockMenuItem(title: title, keyEquivalent: key, handler: handler)
     }
 
     func showHUD(text: String) {
@@ -307,7 +419,7 @@ private final class PinContentView: NSView {
             lbl.textColor = .white
             lbl.alignment = .center
             lbl.wantsLayer = true
-            lbl.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.72).cgColor
+            lbl.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.76).cgColor
             lbl.layer?.cornerRadius = 6
             lbl.translatesAutoresizingMaskIntoConstraints = false
             addSubview(lbl)

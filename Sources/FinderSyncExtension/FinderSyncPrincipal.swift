@@ -18,20 +18,12 @@ public class FinderSyncPrincipal: FIFinderSync {
         FIFinderSyncController.default().directoryURLs = monitored
 
         let wsCenter = NSWorkspace.shared.notificationCenter
-        wsCenter.addObserver(
-            forName: NSWorkspace.didMountNotification,
-            object: nil,
-            queue: .main
-        ) { note in
+        wsCenter.addObserver(forName: NSWorkspace.didMountNotification, object: nil, queue: .main) { note in
             if let url = note.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL {
                 FIFinderSyncController.default().directoryURLs.insert(url)
             }
         }
-        wsCenter.addObserver(
-            forName: NSWorkspace.didUnmountNotification,
-            object: nil,
-            queue: .main
-        ) { note in
+        wsCenter.addObserver(forName: NSWorkspace.didUnmountNotification, object: nil, queue: .main) { note in
             if let url = note.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL {
                 FIFinderSyncController.default().directoryURLs.remove(url)
             }
@@ -41,8 +33,7 @@ public class FinderSyncPrincipal: FIFinderSync {
     public override var toolbarItemName: String { "RightClickPro" }
     public override var toolbarItemToolTip: String { "RightClickPro 截屏与右键工具" }
     public override var toolbarItemImage: NSImage {
-        NSImage(systemSymbolName: "camera.viewfinder", accessibilityDescription: "RightClickPro")
-            ?? NSImage()
+        NSImage(systemSymbolName: "camera.viewfinder", accessibilityDescription: "RightClickPro") ?? NSImage()
     }
 
     public override func menu(for menuKind: FIMenuKind) -> NSMenu {
@@ -53,7 +44,6 @@ public class FinderSyncPrincipal: FIFinderSync {
         contextTargetDir = targetURL?.path ?? selectedURLs.first?.deletingLastPathComponent().path
         contextSelectedPaths = selectedURLs.map { $0.path }
 
-        // Reset per-menu tag mapping so every standard NSMenuItem dispatches to `self`.
         actionPayloads.removeAll()
         nextTag = 1000
 
@@ -63,7 +53,6 @@ public class FinderSyncPrincipal: FIFinderSync {
         let hasSelection = !contextSelectedPaths.isEmpty
         let hasImageSelection = contextSelectedPaths.contains { ImageFileHelper.isImagePath($0) }
 
-        // 1. Screenshot & Recording actions (top priority)
         if config.enableScreenshotActions {
             menu.addItem(makeActionItem("立即截屏（保存到此目录）", symbol: "camera.viewfinder", action: .screenshotToFolder))
             menu.addItem(makeActionItem("滚动长截图（保存到此目录）", symbol: "arrow.up.and.down.text.horizontal", action: .scrollingCaptureToFolder))
@@ -71,7 +60,7 @@ public class FinderSyncPrincipal: FIFinderSync {
             if hasImageSelection {
                 menu.addItem(makeActionItem("贴图置顶", symbol: "pin.fill", action: .pinImages))
                 menu.addItem(makeActionItem("打开标注编辑", symbol: "pencil.and.outline", action: .annotateImage))
-                menu.addItem(makeActionItem("OCR 识别文字", symbol: "text.viewfinder", action: .ocrImage))
+                menu.addItem(makeActionItem("OCR 识别文字 / 二维码", symbol: "text.viewfinder", action: .ocrImage))
             }
             if hasImageSelection && config.enableImageTools {
                 let imgSub = NSMenu(title: "图片工具")
@@ -88,7 +77,6 @@ public class FinderSyncPrincipal: FIFinderSync {
             menu.addItem(.separator())
         }
 
-        // 2. New File
         if config.enableNewFile {
             let newSub = NSMenu(title: "新建文件")
             newSub.addItem(makeActionItem("自定义文件名…", symbol: "square.and.pencil", action: .newFile, argument: "prompt"))
@@ -102,7 +90,6 @@ public class FinderSyncPrincipal: FIFinderSync {
             menu.addItem(newItem)
         }
 
-        // 3. Copy Path / Name
         if config.enableCopyPathAndName {
             menu.addItem(makeActionItem("拷贝路径", symbol: "link", action: .copyPath))
             if hasSelection {
@@ -110,7 +97,6 @@ public class FinderSyncPrincipal: FIFinderSync {
             }
         }
 
-        // 4. Cut / Paste / Delete directly
         if config.enableCutAndPaste {
             if hasSelection {
                 menu.addItem(makeActionItem("剪切", symbol: "scissors", action: .cutFiles))
@@ -119,11 +105,14 @@ public class FinderSyncPrincipal: FIFinderSync {
                 menu.addItem(makeActionItem("粘贴（移动剪切项）", symbol: "doc.on.clipboard", action: .pasteFiles))
             }
         }
+
+        if config.enableMoveToTrash && hasSelection {
+            menu.addItem(makeActionItem("移到废纸篓", symbol: "trash", action: .trashFiles))
+        }
         if config.enableDeleteDirectly && hasSelection {
-            menu.addItem(makeActionItem("彻底删除", symbol: "trash", action: .deleteDirectly))
+            menu.addItem(makeActionItem("永久删除…", symbol: "trash.slash", action: .deleteDirectly))
         }
 
-        // 5. Open with Terminal / custom Apps
         if config.enableOpenWithApps {
             let apps = config.openWithApps.filter { $0.enabled }
             if !apps.isEmpty {
@@ -139,7 +128,6 @@ public class FinderSyncPrincipal: FIFinderSync {
             }
         }
 
-        // 6. Common Paths
         if config.enableCommonPaths {
             let paths = config.commonPaths.filter { $0.enabled }
             let pathSub = NSMenu(title: "常用目录")
@@ -154,7 +142,6 @@ public class FinderSyncPrincipal: FIFinderSync {
             menu.addItem(pathItem)
         }
 
-        // 7. Hidden files toggle
         if config.enableHiddenFileToggle {
             let hidSub = NSMenu(title: "隐藏文件")
             hidSub.addItem(makeActionItem("显示/隐藏所有隐藏文件", symbol: "eye", action: .toggleHiddenFiles))
@@ -183,11 +170,14 @@ public class FinderSyncPrincipal: FIFinderSync {
     ) -> NSMenuItem {
         let tag = nextTag
         nextTag += 1
+        let token = AppConfigStore.readIPCToken()
         actionPayloads[tag] = IPCPayload(
             action: action,
             targetDirectory: contextTargetDir,
             selectedPaths: contextSelectedPaths,
-            argument: argument
+            argument: argument,
+            authToken: token,
+            source: "findersync"
         )
         let item = NSMenuItem(title: title, action: #selector(handleMenuAction(_:)), keyEquivalent: "")
         item.target = self
@@ -199,9 +189,7 @@ public class FinderSyncPrincipal: FIFinderSync {
     }
 
     @objc private func handleMenuAction(_ sender: NSMenuItem) {
-        guard var payload = actionPayloads[sender.tag] else {
-            return
-        }
+        guard var payload = actionPayloads[sender.tag] else { return }
         if payload.targetDirectory == nil || payload.targetDirectory?.isEmpty == true {
             let controller = FIFinderSyncController.default()
             payload.targetDirectory = controller.targetedURL()?.path

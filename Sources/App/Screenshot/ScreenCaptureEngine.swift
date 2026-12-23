@@ -229,16 +229,19 @@ public enum ScreenCaptureEngine {
     }
 
     public static func copyImageToPasteboard(_ cgImage: CGImage) {
-        let nsImage = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
-        if let tiff = nsImage.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
-           let pngData = rep.representation(using: .png, properties: [:]) {
-            pasteboard.setData(pngData, forType: .png)
-            pasteboard.setData(tiff, forType: .tiff)
-        } else {
-            pasteboard.writeObjects([nsImage])
+        // Encode directly in memory to PNG (zero disk writes, zero temp files).
+        let pngBuffer = NSMutableData()
+        if let dest = CGImageDestinationCreateWithData(pngBuffer, "public.png" as CFString, 1, nil) {
+            CGImageDestinationAddImage(dest, cgImage, nil)
+            if CGImageDestinationFinalize(dest) {
+                pasteboard.setData(pngBuffer as Data, forType: .png)
+                return
+            }
         }
+        let nsImage = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        pasteboard.writeObjects([nsImage])
     }
 
     public static func writeImage(_ cgImage: CGImage, to url: URL, format: ScreenshotFormat) throws {

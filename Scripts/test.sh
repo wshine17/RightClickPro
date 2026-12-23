@@ -23,21 +23,19 @@ SOURCES=(
   "$ROOT/Sources/App/Screenshot/ImageAnnotatorWindowController.swift"
   "$ROOT/Sources/App/Screenshot/ScreenshotOverlayController.swift"
   "$ROOT/Sources/App/Screenshot/ImageStitcher.swift"
+  "$ROOT/Sources/App/Screenshot/ScrollingCaptureController.swift"
   "$ROOT/Sources/App/Screenshot/ScreenRecorderController.swift"
   "$ROOT/Sources/App/FinderActions/ImageConverterService.swift"
+  "$ROOT/Sources/App/FinderActions/FinderActionExecutor.swift"
+  "$ROOT/Sources/App/FinderActions/QuickMenuPanelController.swift"
+  "$ROOT/Sources/App/UI/MenuBarController.swift"
+  "$ROOT/Sources/App/UI/PreferencesView.swift"
   "$ROOT/Tests/CoreTests.swift"
 )
 
-EXISTING=()
-for f in "${SOURCES[@]}"; do
-  if [ -f "$f" ]; then
-    EXISTING+=("$f")
-  fi
-done
-
-echo "==> 编译 CoreTests"
+echo "==> 编译 CoreTests（链接全部生产模块）"
 xcrun swiftc -O -swift-version 5 -parse-as-library -target "$TARGET" -sdk "$SDK" \
-  "${EXISTING[@]}" \
+  "${SOURCES[@]}" \
   -framework AppKit \
   -framework SwiftUI \
   -framework ScreenCaptureKit \
@@ -49,6 +47,7 @@ xcrun swiftc -O -swift-version 5 -parse-as-library -target "$TARGET" -sdk "$SDK"
   -framework CoreGraphics \
   -framework ImageIO \
   -framework Carbon \
+  -framework ServiceManagement \
   -o "$ROOT/build/CoreTests"
 
 echo "==> 运行 CoreTests"

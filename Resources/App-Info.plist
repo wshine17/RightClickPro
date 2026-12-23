@@ -19,9 +19,9 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>1.1.0</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>2</string>
     <key>CFBundleURLTypes</key>
     <array>
         <dict>
@@ -46,7 +46,9 @@
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
     <key>NSScreenCaptureUsageDescription</key>
-    <string>RightClickPro 需要屏幕录制权限以提供区域截屏、窗口吸附、放大镜取色和离线 OCR 功能。</string>
+    <string>RightClickPro 需要屏幕录制权限以提供区域截屏、长截图、录屏、放大镜取色和离线 OCR 功能。</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>RightClickPro 仅在你主动开启 MP4 录屏的「录制麦克风」选项时使用麦克风。</string>
     <key>NSAppleEventsUsageDescription</key>
     <string>RightClickPro 需要控制访达（Finder）与终端以在快捷面板中读取当前目录和打开终端。</string>
 </dict>

@@ -1,6 +1,6 @@
 import Foundation
 
-public enum IPCAction: String, Codable {
+public enum IPCAction: String, Codable, Sendable {
     case screenshotToFolder
     case scrollingCaptureToFolder
     case screenRecordToFolder
@@ -13,6 +13,7 @@ public enum IPCAction: String, Codable {
     case copyName
     case cutFiles
     case pasteFiles
+    case trashFiles
     case deleteDirectly
     case openInApp
     case openCommonPath
@@ -21,24 +22,41 @@ public enum IPCAction: String, Codable {
     case hideSelected
     case unhideSelected
     case openPreferences
+
+    /// Actions that mutate filesystem state or sensitive visibility and require token + config re-validation.
+    public var isFileMutating: Bool {
+        switch self {
+        case .newFile, .cutFiles, .pasteFiles, .trashFiles, .deleteDirectly,
+             .convertImage, .hideSelected, .unhideSelected, .toggleHiddenFiles:
+            return true
+        default:
+            return false
+        }
+    }
 }
 
-public struct IPCPayload: Codable, Equatable {
+public struct IPCPayload: Codable, Equatable, Sendable {
     public var action: IPCAction
     public var targetDirectory: String?
     public var selectedPaths: [String]
     public var argument: String?
+    public var authToken: String?
+    public var source: String?
 
     public init(
         action: IPCAction,
         targetDirectory: String? = nil,
         selectedPaths: [String] = [],
-        argument: String? = nil
+        argument: String? = nil,
+        authToken: String? = nil,
+        source: String? = nil
     ) {
         self.action = action
         self.targetDirectory = targetDirectory
         self.selectedPaths = selectedPaths
         self.argument = argument
+        self.authToken = authToken
+        self.source = source
     }
 
     public static let urlScheme = "rightclickpro"
@@ -102,5 +120,20 @@ public enum ImageFileHelper {
     public static func isImagePath(_ path: String) -> Bool {
         let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
         return supportedExtensions.contains(ext)
+    }
+
+    /// Rejects empty paths, relative paths, null bytes, and parent-traversal segments.
+    public static func isSafeAbsolutePath(_ rawPath: String) -> Bool {
+        guard !rawPath.isEmpty,
+              !rawPath.contains("\0"),
+              rawPath.hasPrefix("/")
+        else {
+            return false
+        }
+        let segments = rawPath.split(separator: "/")
+        if segments.contains("..") {
+            return false
+        }
+        return true
     }
 }

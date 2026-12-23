@@ -4,9 +4,10 @@ import CoreImage
 
 // MARK: - Tool Types
 
-public enum AnnotationTool: String, CaseIterable, Identifiable {
+public enum AnnotationTool: String, CaseIterable, Identifiable, Sendable {
     case select
     case rectangle
+    case dashedRectangle
     case ellipse
     case arrow
     case line
@@ -15,13 +16,16 @@ public enum AnnotationTool: String, CaseIterable, Identifiable {
     case text
     case stepNumber
     case mosaic
+    case blur
+    case solidRedact
 
     public var id: String { rawValue }
 
     public var displayName: String {
         switch self {
-        case .select: return "移动选区"
+        case .select: return "选择 / 移动"
         case .rectangle: return "矩形"
+        case .dashedRectangle: return "虚线框"
         case .ellipse: return "椭圆"
         case .arrow: return "箭头"
         case .line: return "直线"
@@ -30,13 +34,16 @@ public enum AnnotationTool: String, CaseIterable, Identifiable {
         case .text: return "文字"
         case .stepNumber: return "序号"
         case .mosaic: return "马赛克"
+        case .blur: return "模糊"
+        case .solidRedact: return "纯色遮挡"
         }
     }
 
     public var symbolName: String {
         switch self {
-        case .select: return "arrow.up.and.down.and.arrow.left.and.right"
+        case .select: return "cursorarrow"
         case .rectangle: return "rectangle"
+        case .dashedRectangle: return "rectangle.dashed"
         case .ellipse: return "circle"
         case .arrow: return "arrow.up.right"
         case .line: return "line.diagonal"
@@ -45,6 +52,34 @@ public enum AnnotationTool: String, CaseIterable, Identifiable {
         case .text: return "textformat"
         case .stepNumber: return "1.circle.fill"
         case .mosaic: return "checkerboard.rectangle"
+        case .blur: return "aqi.medium"
+        case .solidRedact: return "rectangle.fill"
+        }
+    }
+
+    public var isRedactionTool: Bool {
+        self == .mosaic || self == .blur || self == .solidRedact
+    }
+}
+
+// MARK: - Render Error
+
+public enum AnnotationRenderError: LocalizedError {
+    case incompatibleBaseImage
+    case contextCreationFailed
+    case filterFailed(String)
+    case imageExportFailed
+
+    public var errorDescription: String? {
+        switch self {
+        case .incompatibleBaseImage:
+            return "无法转换图片色彩格式，已中止导出以防止泄露未遮挡原图。"
+        case .contextCreationFailed:
+            return "无法创建兼容的 RGB 绘图环境，已中止导出，请重试。"
+        case .filterFailed(let name):
+            return "隐私遮挡滤镜（\(name)）处理失败，已中止导出，请重试。"
+        case .imageExportFailed:
+            return "合成最终标注图片失败，已中止导出，请重试。"
         }
     }
 }
@@ -58,6 +93,7 @@ public struct AnnotationPalette {
         "#FFD60A", // Yellow
         "#34C759", // Green
         "#0A84FF", // Blue
+        "#111111", // Near Black (ideal for solid redaction)
         "#FFFFFF", // White
     ]
 
@@ -76,9 +112,42 @@ public struct AnnotationPalette {
     }
 }
 
-// MARK: - Annotation Item (logical top-left coordinates)
+// MARK: - Constraint & Geometry Helpers
 
-public struct AnnotationItem: Identifiable, Equatable {
+public enum AnnotationGeometry {
+    /// Applies Shift constraints: square for rects/redaction, circle for ellipse, 45° snap for line/arrow.
+    public static func constrainEndPoint(
+        start: CGPoint,
+        end: CGPoint,
+        tool: AnnotationTool,
+        shiftHeld: Bool
+    ) -> CGPoint {
+        guard shiftHeld else { return end }
+        let dx = end.x - start.x
+        let dy = end.y - start.y
+        switch tool {
+        case .rectangle, .dashedRectangle, .ellipse, .mosaic, .blur, .solidRedact:
+            let side = max(abs(dx), abs(dy))
+            return CGPoint(
+                x: start.x + (dx >= 0 ? side : -side),
+                y: start.y + (dy >= 0 ? side : -side)
+            )
+        case .line, .arrow:
+            let len = hypot(dx, dy)
+            guard len > 0.5 else { return end }
+            let angle = atan2(dy, dx)
+            let snapStep = CGFloat.pi / 4.0 // 0°, 45°, 90°, ...
+            let snapped = (angle / snapStep).rounded() * snapStep
+            return CGPoint(x: start.x + cos(snapped) * len, y: start.y + sin(snapped) * len)
+        default:
+            return end
+        }
+    }
+}
+
+// MARK: - Annotation Item (logical top-left OR original pixel coordinates)
+
+public struct AnnotationItem: Identifiable, Equatable, Sendable {
     public var id: UUID
     public var tool: AnnotationTool
     public var startPoint: CGPoint
@@ -115,11 +184,55 @@ public struct AnnotationItem: Identifiable, Equatable {
     }
 
     public var boundingRect: CGRect {
-        let minX = min(startPoint.x, endPoint.x)
-        let minY = min(startPoint.y, endPoint.y)
-        let width = abs(endPoint.x - startPoint.x)
-        let height = abs(endPoint.y - startPoint.y)
-        return CGRect(x: minX, y: minY, width: width, height: height)
+        switch tool {
+        case .freehand, .highlighter:
+            guard let first = points.first else {
+                return CGRect(origin: startPoint, size: .zero)
+            }
+            var minX = first.x, maxX = first.x, minY = first.y, maxY = first.y
+            for p in points.dropFirst() {
+                minX = min(minX, p.x); maxX = max(maxX, p.x)
+                minY = min(minY, p.y); maxY = max(maxY, p.y)
+            }
+            return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+        case .stepNumber:
+            let r = max(12, lineWidth * 3.8 + 4)
+            return CGRect(x: startPoint.x - r, y: startPoint.y - r, width: r * 2, height: r * 2)
+        case .text:
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: fontSize, weight: .semibold)
+            ]
+            let size = (text as NSString).size(withAttributes: attrs)
+            return CGRect(origin: startPoint, size: CGSize(width: max(24, size.width), height: max(fontSize * 1.2, size.height)))
+        default:
+            let minX = min(startPoint.x, endPoint.x)
+            let minY = min(startPoint.y, endPoint.y)
+            return CGRect(x: minX, y: minY, width: abs(endPoint.x - startPoint.x), height: abs(endPoint.y - startPoint.y))
+        }
+    }
+
+    public func hitTest(point: CGPoint, tolerance: CGFloat = 10) -> Bool {
+        switch tool {
+        case .line, .arrow:
+            let dx = endPoint.x - startPoint.x
+            let dy = endPoint.y - startPoint.y
+            let lenSq = dx * dx + dy * dy
+            if lenSq < 1 { return hypot(point.x - startPoint.x, point.y - startPoint.y) <= tolerance }
+            let t = max(0, min(1, ((point.x - startPoint.x) * dx + (point.y - startPoint.y) * dy) / lenSq))
+            let projX = startPoint.x + t * dx
+            let projY = startPoint.y + t * dy
+            return hypot(point.x - projX, point.y - projY) <= max(tolerance, lineWidth + 6)
+        default:
+            return boundingRect.insetBy(dx: -tolerance, dy: -tolerance).contains(point)
+        }
+    }
+
+    public mutating func translate(dx: CGFloat, dy: CGFloat) {
+        startPoint = CGPoint(x: startPoint.x + dx, y: startPoint.y + dy)
+        endPoint = CGPoint(x: endPoint.x + dx, y: endPoint.y + dy)
+        if !points.isEmpty {
+            points = points.map { CGPoint(x: $0.x + dx, y: $0.y + dy) }
+        }
     }
 }
 
@@ -143,10 +256,40 @@ public final class AnnotationDocument {
         return maxExisting + 1
     }
 
+    public func beginSnapshot() {
+        undoStack.append(items)
+        redoStack.removeAll()
+    }
+
     public func push(_ item: AnnotationItem) {
         undoStack.append(items)
         redoStack.removeAll()
         items.append(item)
+    }
+
+    public func updateInPlace(_ item: AnnotationItem) {
+        guard let idx = items.firstIndex(where: { $0.id == item.id }) else { return }
+        items[idx] = item
+    }
+
+    public func replace(_ item: AnnotationItem) {
+        guard let idx = items.firstIndex(where: { $0.id == item.id }) else { return }
+        undoStack.append(items)
+        redoStack.removeAll()
+        items[idx] = item
+    }
+
+    @discardableResult
+    public func remove(id: UUID) -> Bool {
+        guard let idx = items.firstIndex(where: { $0.id == id }) else { return false }
+        undoStack.append(items)
+        redoStack.removeAll()
+        items.remove(at: idx)
+        return true
+    }
+
+    public func topHitItem(at point: CGPoint, tolerance: CGFloat = 10) -> AnnotationItem? {
+        items.reversed().first { $0.hitTest(point: point, tolerance: tolerance) }
     }
 
     @discardableResult
@@ -173,20 +316,51 @@ public final class AnnotationDocument {
     }
 }
 
-// MARK: - Renderer (shared between live preview and export)
+// MARK: - Renderer (shared between live preview and strict export)
 
 public enum AnnotationRenderer {
     private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private static let sRGBColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
 
-    /// Draws annotation items into a flipped (origin top-left, Y down) CGContext in logical coordinates.
+    /// Converts ANY CGImage (indexed palette PNG, grayscale, CMYK, Display P3, etc.) into a
+    /// guaranteed 32-bit sRGB RGBA premultipliedLast CGImage so rendering and CoreImage filters never fail.
+    public static func makeCompatibleRGBImage(_ image: CGImage) throws -> CGImage {
+        let width = image.width
+        let height = image.height
+        guard width > 0, height > 0 else {
+            throw AnnotationRenderError.incompatibleBaseImage
+        }
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: sRGBColorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        ) else {
+            throw AnnotationRenderError.contextCreationFailed
+        }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        guard let rgbImage = ctx.makeImage() else {
+            throw AnnotationRenderError.incompatibleBaseImage
+        }
+        return rgbImage
+    }
+
+    /// Draws annotation items into a flipped (origin top-left, Y down) CGContext in `canvasSize` coordinates.
     public static func draw(
         _ items: [AnnotationItem],
         in ctx: CGContext,
         baseImage: CGImage?,
-        canvasSize: CGSize
+        canvasSize: CGSize,
+        selectedID: UUID? = nil
     ) {
         for item in items {
-            drawItem(item, in: ctx, baseImage: baseImage, canvasSize: canvasSize)
+            try? drawItem(item, in: ctx, baseImage: baseImage, canvasSize: canvasSize, strict: false)
+            if item.id == selectedID {
+                drawSelectionOutline(for: item, in: ctx)
+            }
         }
     }
 
@@ -194,9 +368,11 @@ public enum AnnotationRenderer {
         _ item: AnnotationItem,
         in ctx: CGContext,
         baseImage: CGImage?,
-        canvasSize: CGSize
-    ) {
+        canvasSize: CGSize,
+        strict: Bool
+    ) throws {
         ctx.saveGState()
+        defer { ctx.restoreGState() }
         let color = AnnotationPalette.cgColor(hex: item.colorHex)
 
         switch item.tool {
@@ -208,6 +384,17 @@ public enum AnnotationRenderer {
             guard rect.width >= 1, rect.height >= 1 else { break }
             ctx.setStrokeColor(color)
             ctx.setLineWidth(item.lineWidth)
+            ctx.setLineJoin(.round)
+            let path = CGPath(roundedRect: rect, cornerWidth: 2, cornerHeight: 2, transform: nil)
+            ctx.addPath(path)
+            ctx.strokePath()
+
+        case .dashedRectangle:
+            let rect = item.boundingRect
+            guard rect.width >= 1, rect.height >= 1 else { break }
+            ctx.setStrokeColor(color)
+            ctx.setLineWidth(item.lineWidth)
+            ctx.setLineDash(phase: 0, lengths: [max(6, item.lineWidth * 2.5), max(4, item.lineWidth * 1.6)])
             ctx.setLineJoin(.round)
             let path = CGPath(roundedRect: rect, cornerWidth: 2, cornerHeight: 2, transform: nil)
             ctx.addPath(path)
@@ -307,9 +494,60 @@ public enum AnnotationRenderer {
             NSGraphicsContext.restoreGraphicsState()
 
         case .mosaic:
-            drawMosaic(rect: item.boundingRect, baseImage: baseImage, canvasSize: canvasSize, blockStrength: item.lineWidth, in: ctx)
-        }
+            try drawFilteredRect(
+                rect: item.boundingRect,
+                baseImage: baseImage,
+                canvasSize: canvasSize,
+                filterName: "CIPixellate",
+                strength: item.lineWidth,
+                strict: strict,
+                in: ctx
+            )
 
+        case .blur:
+            try drawFilteredRect(
+                rect: item.boundingRect,
+                baseImage: baseImage,
+                canvasSize: canvasSize,
+                filterName: "CIGaussianBlur",
+                strength: item.lineWidth,
+                strict: strict,
+                in: ctx
+            )
+
+        case .solidRedact:
+            let rect = item.boundingRect.intersection(CGRect(origin: .zero, size: canvasSize))
+            guard rect.width >= 1, rect.height >= 1 else { break }
+            // Completely opaque solid fill — zero original pixels remain underneath.
+            let opaqueColor = AnnotationPalette.cgColor(hex: item.colorHex, alpha: 1.0)
+            ctx.setFillColor(opaqueColor)
+            ctx.fill(rect)
+        }
+    }
+
+    private static func drawSelectionOutline(for item: AnnotationItem, in ctx: CGContext) {
+        let rect = item.boundingRect.insetBy(dx: -4, dy: -4)
+        ctx.saveGState()
+        ctx.setStrokeColor(NSColor.systemCyan.cgColor)
+        ctx.setLineWidth(1.5)
+        ctx.setLineDash(phase: 0, lengths: [4, 3])
+        ctx.stroke(rect)
+        ctx.setLineDash(phase: 0, lengths: [])
+
+        let handles = [
+            CGPoint(x: rect.minX, y: rect.minY),
+            CGPoint(x: rect.maxX, y: rect.minY),
+            CGPoint(x: rect.maxX, y: rect.maxY),
+            CGPoint(x: rect.minX, y: rect.maxY),
+        ]
+        for h in handles {
+            let hr = CGRect(x: h.x - 4, y: h.y - 4, width: 8, height: 8)
+            ctx.setFillColor(NSColor.white.cgColor)
+            ctx.fillEllipse(in: hr)
+            ctx.setStrokeColor(NSColor.systemCyan.cgColor)
+            ctx.setLineWidth(1.2)
+            ctx.strokeEllipse(in: hr)
+        }
         ctx.restoreGState()
     }
 
@@ -352,18 +590,21 @@ public enum AnnotationRenderer {
         ctx.fillPath()
     }
 
-    private static func drawMosaic(
+    private static func drawFilteredRect(
         rect: CGRect,
         baseImage: CGImage?,
         canvasSize: CGSize,
-        blockStrength: CGFloat,
+        filterName: String,
+        strength: CGFloat,
+        strict: Bool,
         in ctx: CGContext
-    ) {
+    ) throws {
         let clipped = rect.intersection(CGRect(origin: .zero, size: canvasSize))
         guard clipped.width >= 2, clipped.height >= 2 else { return }
 
         guard let baseImage = baseImage else {
-            ctx.setFillColor(NSColor.gray.withAlphaComponent(0.55).cgColor)
+            if strict { throw AnnotationRenderError.filterFailed(filterName) }
+            ctx.setFillColor(NSColor.gray.withAlphaComponent(0.6).cgColor)
             ctx.fill(clipped)
             return
         }
@@ -375,26 +616,47 @@ public enum AnnotationRenderer {
             y: clipped.minY * scaleY,
             width: clipped.width * scaleX,
             height: clipped.height * scaleY
-        ).integral
+        ).integral.intersection(CGRect(x: 0, y: 0, width: baseImage.width, height: baseImage.height))
 
         guard pixelCrop.width >= 1, pixelCrop.height >= 1,
               let cropped = baseImage.cropping(to: pixelCrop)
         else {
+            if strict { throw AnnotationRenderError.filterFailed(filterName) }
             return
         }
 
         let ciImage = CIImage(cgImage: cropped)
-        let pixelScale = max(10.0, blockStrength * 4.5 * max(scaleX, 1.0))
         let filteredImage: CIImage
-        if let filter = CIFilter(name: "CIPixellate") {
+        if filterName == "CIGaussianBlur" {
+            guard let filter = CIFilter(name: "CIGaussianBlur") else {
+                if strict { throw AnnotationRenderError.filterFailed(filterName) }
+                return
+            }
+            let radius = max(6.0, strength * 3.5 * max(scaleX, 1.0))
+            filter.setValue(ciImage.clampedToExtent(), forKey: kCIInputImageKey)
+            filter.setValue(radius, forKey: kCIInputRadiusKey)
+            guard let out = filter.outputImage?.cropped(to: ciImage.extent) else {
+                if strict { throw AnnotationRenderError.filterFailed(filterName) }
+                return
+            }
+            filteredImage = out
+        } else {
+            guard let filter = CIFilter(name: "CIPixellate") else {
+                if strict { throw AnnotationRenderError.filterFailed(filterName) }
+                return
+            }
+            let pixelScale = max(10.0, strength * 4.5 * max(scaleX, 1.0))
             filter.setValue(ciImage, forKey: kCIInputImageKey)
             filter.setValue(pixelScale, forKey: kCIInputScaleKey)
-            filteredImage = (filter.outputImage ?? ciImage).cropped(to: ciImage.extent)
-        } else {
-            filteredImage = ciImage
+            guard let out = filter.outputImage?.cropped(to: ciImage.extent) else {
+                if strict { throw AnnotationRenderError.filterFailed(filterName) }
+                return
+            }
+            filteredImage = out
         }
 
-        guard let mosaicCG = ciContext.createCGImage(filteredImage, from: ciImage.extent) else {
+        guard let outCG = ciContext.createCGImage(filteredImage, from: ciImage.extent) else {
+            if strict { throw AnnotationRenderError.filterFailed(filterName) }
             return
         }
 
@@ -403,21 +665,25 @@ public enum AnnotationRenderer {
         ctx.clip(to: clipped)
         ctx.translateBy(x: 0, y: clipped.minY + clipped.maxY)
         ctx.scaleBy(x: 1, y: -1)
-        ctx.draw(mosaicCG, in: clipped)
+        ctx.draw(outCG, in: clipped)
         ctx.restoreGState()
     }
 
-    /// Renders baseImage + logical-space annotations into a full-resolution CGImage.
-    public static func renderFinalImage(
+    /// Strict final image render: ALWAYS converts baseImage into 32-bit sRGB RGBA (fixes indexed PNG,
+    /// grayscale, and transparent PNG). If annotations exist and ANY step fails, THROWS instead of
+    /// silently returning the unredacted original image!
+    public static func renderFinalImageStrict(
         baseImage: CGImage,
         annotations: [AnnotationItem],
         logicalSize: CGSize
-    ) -> CGImage {
-        guard !annotations.isEmpty else { return baseImage }
+    ) throws -> CGImage {
+        if annotations.isEmpty {
+            return baseImage
+        }
 
-        let width = baseImage.width
-        let height = baseImage.height
-        let colorSpace = baseImage.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let compatibleBase = try makeCompatibleRGBImage(baseImage)
+        let width = compatibleBase.width
+        let height = compatibleBase.height
 
         guard let ctx = CGContext(
             data: nil,
@@ -425,24 +691,27 @@ public enum AnnotationRenderer {
             height: height,
             bitsPerComponent: 8,
             bytesPerRow: 0,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            space: sRGBColorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
         ) else {
-            return baseImage
+            throw AnnotationRenderError.contextCreationFailed
         }
 
-        // Draw base image upright
-        ctx.draw(baseImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+        ctx.draw(compatibleBase, in: CGRect(x: 0, y: 0, width: width, height: height))
 
-        // Flip into logical top-left coordinates for annotation rendering
         let scaleX = CGFloat(width) / max(1, logicalSize.width)
         let scaleY = CGFloat(height) / max(1, logicalSize.height)
         ctx.saveGState()
         ctx.translateBy(x: 0, y: CGFloat(height))
         ctx.scaleBy(x: scaleX, y: -scaleY)
-        draw(annotations, in: ctx, baseImage: baseImage, canvasSize: logicalSize)
+        for item in annotations {
+            try drawItem(item, in: ctx, baseImage: compatibleBase, canvasSize: logicalSize, strict: true)
+        }
         ctx.restoreGState()
 
-        return ctx.makeImage() ?? baseImage
+        guard let output = ctx.makeImage() else {
+            throw AnnotationRenderError.imageExportFailed
+        }
+        return output
     }
 }
