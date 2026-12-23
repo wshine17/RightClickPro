@@ -1,0 +1,11 @@
+# Build & backup outputs
+build/
+RightClickPro.app/
+Backups/
+*.log
+.DS_Store
+
+# Personal / runtime configs (never commit)
+config.json
+History/
+.ipc_token
