@@ -9,3 +9,4 @@ Backups/
 config.json
 History/
 .ipc_token
+.codesign-identity

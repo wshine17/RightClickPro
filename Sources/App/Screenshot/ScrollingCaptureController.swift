@@ -109,13 +109,9 @@ public final class ScrollingCaptureController: @unchecked Sendable {
         let displayID = display.displayID
         Task { @MainActor in
             do {
-                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                let filter = try await ScreenCaptureEngine.displayFilter(for: displayID)
                 guard self.isActive && self.sessionID == mySession else { return }
-                guard let screen = content.displays.first(where: { $0.displayID == displayID }) else {
-                    throw ScreenCaptureError.noDisplaysFound
-                }
-                let own = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
-                self.cachedFilter = SCContentFilter(display: screen, excludingApplications: own, exceptingWindows: [])
+                self.cachedFilter = filter
                 let cfg = SCStreamConfiguration()
                 cfg.sourceRect = sourceRect
                 cfg.width = Int(pixels.width)

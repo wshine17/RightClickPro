@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build RightClickPro (Ad-hoc signing)
+        run: CODESIGN_IDENTITY="-" bash Scripts/build.sh
+
+      - name: Verify code signature
+        run: codesign --verify --deep --strict --verbose=2 RightClickPro.app
+
+      - name: Run unit and regression tests
+        run: bash Scripts/test.sh

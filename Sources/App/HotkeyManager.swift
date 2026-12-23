@@ -1,4 +1,5 @@
 import Carbon
+import Combine
 import Foundation
 
 public enum HotkeyIdentifier: UInt32, CaseIterable, Sendable {
@@ -23,25 +24,71 @@ public enum HotkeyIdentifier: UInt32, CaseIterable, Sendable {
     }
 }
 
-public final class HotkeyManager: @unchecked Sendable {
+public final class HotkeyManager: ObservableObject, @unchecked Sendable {
     public static let shared = HotkeyManager()
+
+    public typealias HotkeyRegistrar = (UInt32, UInt32, EventHotKeyID, EventTargetRef?, OptionBits, UnsafeMutablePointer<EventHotKeyRef?>) -> OSStatus
+    public typealias HotkeyUnregistrar = (EventHotKeyRef) -> OSStatus
 
     private var eventHandlerRef: EventHandlerRef?
     private var hotKeyRefs: [HotkeyIdentifier: EventHotKeyRef] = [:]
     private var registeredCombos: [HotkeyIdentifier: HotkeyCombo] = [:]
     private var handlers: [HotkeyIdentifier: () -> Void] = [:]
-    public private(set) var failedHotkeys: Set<HotkeyIdentifier> = []
+    @Published public private(set) var failedHotkeys: Set<HotkeyIdentifier> = []
     private var isPaused: Bool = false
     private let signature: OSType = 0x52435052 // 'RCPR'
+    private let registerImpl: HotkeyRegistrar
+    private let unregisterImpl: HotkeyUnregistrar
+    private let installsCarbonHandler: Bool
 
-    private init() {
-        installEventHandler()
+    private convenience init() {
+        self.init(
+            registerImpl: { RegisterEventHotKey($0, $1, $2, $3, $4, $5) },
+            unregisterImpl: { UnregisterEventHotKey($0) },
+            installsCarbonHandler: true
+        )
+    }
+
+    public init(
+        registerImpl: @escaping HotkeyRegistrar,
+        unregisterImpl: @escaping HotkeyUnregistrar = { _ in noErr },
+        installsCarbonHandler: Bool = false
+    ) {
+        self.registerImpl = registerImpl
+        self.unregisterImpl = unregisterImpl
+        self.installsCarbonHandler = installsCarbonHandler
+        if installsCarbonHandler {
+            installEventHandler()
+        }
     }
 
     deinit {
         unregisterAll()
         if let ref = eventHandlerRef {
             RemoveEventHandler(ref)
+        }
+    }
+
+    private func setFailed(_ id: HotkeyIdentifier, failed: Bool) {
+        let apply = {
+            if failed {
+                self.failedHotkeys.insert(id)
+            } else {
+                self.failedHotkeys.remove(id)
+            }
+        }
+        if Thread.isMainThread {
+            apply()
+        } else {
+            DispatchQueue.main.async(execute: apply)
+        }
+    }
+
+    private func clearAllFailed() {
+        if Thread.isMainThread {
+            failedHotkeys.removeAll()
+        } else {
+            DispatchQueue.main.async { self.failedHotkeys.removeAll() }
         }
     }
 
@@ -77,30 +124,30 @@ public final class HotkeyManager: @unchecked Sendable {
 
         let hotKeyID = EventHotKeyID(signature: signature, id: id.rawValue)
         var hotKeyRef: EventHotKeyRef?
-        let status = RegisterEventHotKey(
+        let status = registerImpl(
             combo.keyCode,
             combo.modifiers,
             hotKeyID,
-            GetApplicationEventTarget(),
+            installsCarbonHandler ? GetApplicationEventTarget() : nil,
             0,
             &hotKeyRef
         )
         if status == noErr, let ref = hotKeyRef {
             hotKeyRefs[id] = ref
             registeredCombos[id] = combo
-            failedHotkeys.remove(id)
+            setFailed(id, failed: false)
             return true
         }
 
         // Roll back to previous working hotkey if one existed.
-        failedHotkeys.insert(id)
+        var rolledBack = false
         if let prev = previousCombo, let prevHandler = previousHandler {
             var rollbackRef: EventHotKeyRef?
-            let rbStatus = RegisterEventHotKey(
+            let rbStatus = registerImpl(
                 prev.keyCode,
                 prev.modifiers,
                 hotKeyID,
-                GetApplicationEventTarget(),
+                installsCarbonHandler ? GetApplicationEventTarget() : nil,
                 0,
                 &rollbackRef
             )
@@ -108,28 +155,31 @@ public final class HotkeyManager: @unchecked Sendable {
                 hotKeyRefs[id] = ref
                 registeredCombos[id] = prev
                 handlers[id] = prevHandler
+                rolledBack = true
             }
         }
-        NSLog("[RightClickPro] Failed to register hotkey \(id.rawValue): status \(status)")
+        setFailed(id, failed: !rolledBack)
+        NSLog("[RightClickPro] Failed to register hotkey \(id.rawValue): status \(status) (rolledBack=\(rolledBack))")
         return false
     }
 
     public func unregister(id: HotkeyIdentifier) {
         if let ref = hotKeyRefs.removeValue(forKey: id) {
-            UnregisterEventHotKey(ref)
+            _ = unregisterImpl(ref)
         }
         registeredCombos.removeValue(forKey: id)
-        failedHotkeys.remove(id)
+        setFailed(id, failed: false)
         handlers.removeValue(forKey: id)
     }
 
     public func unregisterAll() {
         for (_, ref) in hotKeyRefs {
-            UnregisterEventHotKey(ref)
+            _ = unregisterImpl(ref)
         }
         hotKeyRefs.removeAll()
         registeredCombos.removeAll()
         handlers.removeAll()
+        clearAllFailed()
     }
 
     private func installEventHandler() {

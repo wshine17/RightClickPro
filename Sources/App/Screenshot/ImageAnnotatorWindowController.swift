@@ -132,6 +132,7 @@ public final class ImageAnnotatorWindowController: NSWindowController {
         zoomStack.spacing = 8
         zoomStack.translatesAutoresizingMaskIntoConstraints = false
 
+        scrollView.contentView = CenteringClipView()
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = true
@@ -161,10 +162,22 @@ public final class ImageAnnotatorWindowController: NSWindowController {
         ])
 
         window.contentView = container
+        canvas.onCancel = { [weak self] in self?.close() }
+        canvas.onCopy = { [weak self] in
+            guard let self = self, let img = self.renderOutputStrict() else { return }
+            ScreenCaptureEngine.copyImageToPasteboard(img)
+            ToastHUD.show("已复制标注图片")
+        }
+        canvas.onSave = { [weak self] in
+            guard let self = self, let img = self.renderOutputStrict() else { return }
+            ScreenshotDeliveryService.shared.deliver(image: img, intent: .explicitSaveAs)
+        }
+        canvas.onZoomIn = { [weak self] in self?.adjustZoom(by: 0.25) }
+        canvas.onZoomOut = { [weak self] in self?.adjustZoom(by: -0.25) }
+        canvas.onZoomReset = { [weak self] in self?.resetZoomToFit() }
         if reviewCompletion != nil {
             window.minSize = NSSize(width: max(minW, toolbar.fittingSize.width + 24), height: minH)
             canvas.onConfirm = { [weak self] in self?.confirmReview() }
-            canvas.onCancel = { [weak self] in self?.close() }
             container.layoutSubtreeIfNeeded()
             let fitWidth = max(1, scrollView.contentSize.width - 16) / CGFloat(baseImage.width)
             canvas.zoomScale = min(1,fitWidth)
@@ -173,6 +186,7 @@ public final class ImageAnnotatorWindowController: NSWindowController {
             window.makeFirstResponder(canvas)
         } else {
             resetZoomToFit()
+            window.makeFirstResponder(canvas)
         }
     }
 
@@ -242,7 +256,8 @@ extension ImageAnnotatorWindowController: ScreenshotToolbarDelegate {
 
     public func toolbarDidTriggerOCR(_ toolbar: ScreenshotToolbarView) {
         guard let img = renderOutputStrict() else { return }
-        OCRResultWindowController.present(cgImage: img)
+        let title = sourceURL.map { "OCR — \($0.lastPathComponent)" } ?? "OCR 文字与二维码识别"
+        OCRResultWindowController.handleOCRRequest(cgImage: img, title: title)
     }
 
     public func toolbarDidTriggerPin(_ toolbar: ScreenshotToolbarView) {
@@ -274,6 +289,21 @@ extension ImageAnnotatorWindowController: ScreenshotToolbarDelegate {
     }
 }
 
+private final class CenteringClipView: NSClipView {
+    override func constrainBoundsRect(_ proposedBounds: NSRect) -> NSRect {
+        var rect = super.constrainBoundsRect(proposedBounds)
+        guard let docView = documentView else { return rect }
+        let docFrame = docView.frame
+        if docFrame.width < rect.width {
+            rect.origin.x = -floor((rect.width - docFrame.width) / 2)
+        }
+        if docFrame.height < rect.height {
+            rect.origin.y = -floor((rect.height - docFrame.height) / 2)
+        }
+        return rect
+    }
+}
+
 // MARK: - Original-Pixel Coordinate Canvas
 
 private final class StandaloneAnnotationCanvas: NSView {
@@ -285,6 +315,11 @@ private final class StandaloneAnnotationCanvas: NSView {
     var activeLineWidth: CGFloat = 3.5
     var onConfirm: (() -> Void)?
     var onCancel: (() -> Void)?
+    var onCopy: (() -> Void)?
+    var onSave: (() -> Void)?
+    var onZoomIn: (() -> Void)?
+    var onZoomOut: (() -> Void)?
+    var onZoomReset: (() -> Void)?
     var onUndoRedoChange: ((Bool, Bool) -> Void)?
 
     var zoomScale: CGFloat = 1.0 {
@@ -300,6 +335,7 @@ private final class StandaloneAnnotationCanvas: NSView {
     private var draftItem: AnnotationItem?
     private var dragStartImagePoint: CGPoint = .zero
     private var dragOriginalItem: AnnotationItem?
+    private var activeResizeHandle: AnnotationHandle?
     private var inlineField: NSTextField?
     private var inlineOriginPixel: CGPoint = .zero
     private var editingTextItemID: UUID?
@@ -358,13 +394,24 @@ private final class StandaloneAnnotationCanvas: NSView {
         let effectiveWidth = activeLineWidth * strokeScale
 
         if activeTool == .select {
-            if let hit = document.topHitItem(at: imgPt, tolerance: 12 / max(0.25, zoomScale)) {
+            let tol = 12 / max(0.25, zoomScale)
+            if let sid = selectedID,
+               let selectedItem = document.items.first(where: { $0.id == sid }),
+               let handle = selectedItem.hitTestHandle(at: imgPt, tolerance: tol) {
+                activeResizeHandle = handle
+                dragOriginalItem = selectedItem
+                document.beginSnapshot()
+                needsDisplay = true
+                return
+            }
+            if let hit = document.topHitItem(at: imgPt, tolerance: tol) {
                 selectedID = hit.id
                 if event.clickCount == 2 && hit.tool == .text {
                     editingTextItemID = hit.id
                     inlineOriginPixel = hit.startPoint
                     showInlineTextField(atPixel: hit.startPoint, initialText: hit.text, colorHex: hit.colorHex, fontSize: hit.fontSize)
                 } else {
+                    activeResizeHandle = nil
                     dragStartImagePoint = imgPt
                     dragOriginalItem = hit
                     document.beginSnapshot()
@@ -412,6 +459,13 @@ private final class StandaloneAnnotationCanvas: NSView {
         let viewPt = convert(event.locationInWindow, from: nil)
         let imgPt = toImagePixel(viewPt)
 
+        if activeTool == .select, let handle = activeResizeHandle, var orig = dragOriginalItem {
+            orig.resize(handle: handle, to: imgPt, shiftHeld: event.modifierFlags.contains(.shift))
+            document.updateInPlace(orig)
+            needsDisplay = true
+            return
+        }
+
         if activeTool == .select, var orig = dragOriginalItem {
             let dx = imgPt.x - dragStartImagePoint.x
             let dy = imgPt.y - dragStartImagePoint.y
@@ -437,8 +491,9 @@ private final class StandaloneAnnotationCanvas: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
-        if dragOriginalItem != nil {
+        if dragOriginalItem != nil || activeResizeHandle != nil {
             dragOriginalItem = nil
+            activeResizeHandle = nil
             onUndoRedoChange?(document.canUndo, document.canRedo)
             return
         }
@@ -453,7 +508,16 @@ private final class StandaloneAnnotationCanvas: NSView {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
 
-        if event.keyCode == 53, let onCancel { onCancel(); return }
+        if event.keyCode == 53 {
+            if let field = inlineField {
+                field.removeFromSuperview()
+                inlineField = nil
+                editingTextItemID = nil
+                window?.makeFirstResponder(self)
+                return
+            }
+            if let onCancel { onCancel(); return }
+        }
         if (event.keyCode == 36 || event.keyCode == 76), !event.isARepeat, draftItem == nil, let onConfirm {
             onConfirm()
             return
@@ -467,13 +531,20 @@ private final class StandaloneAnnotationCanvas: NSView {
             }
             return
         }
-        if flags.contains(.command) && chars == "z" {
-            if flags.contains(.shift) {
-                redo()
-            } else {
-                undo()
+        if flags.contains(.command) {
+            if chars == "z" {
+                if flags.contains(.shift) {
+                    redo()
+                } else {
+                    undo()
+                }
+                return
             }
-            return
+            if chars == "c" { onCopy?(); return }
+            if chars == "s" { onSave?(); return }
+            if chars == "=" || chars == "+" || event.keyCode == 69 { onZoomIn?(); return }
+            if chars == "-" || event.keyCode == 78 { onZoomOut?(); return }
+            if chars == "0" || event.keyCode == 82 { onZoomReset?(); return }
         }
         super.keyDown(with: event)
     }

@@ -448,7 +448,156 @@ func runAllTests() async throws {
         assertTrue(sz > 0, "ImageConverterService \(target.rawValue.uppercased()) non-empty (\(sz) bytes)")
     }
 
-    print("\n🎉 All RightClickPro v1.1 core & regression tests PASSED!")
+    // 11. v1.2.1 Route A regression tests
+
+    // 11a. Independent monotonic PTS gates for system audio and microphone
+    var sysGate = MonotonicPTSGate()
+    var micGate = MonotonicPTSGate()
+    let p1 = CMTime(seconds: 1.0, preferredTimescale: 48000)
+    let p2 = CMTime(seconds: 1.02, preferredTimescale: 48000)
+    let pOverlap = CMTime(seconds: 1.01, preferredTimescale: 48000)
+    assertTrue(sysGate.shouldAccept(p1), "MonotonicPTSGate sys accepts first PTS")
+    sysGate.recordAccepted(p1)
+    assertTrue(!sysGate.shouldAccept(p1), "MonotonicPTSGate sys rejects duplicate PTS")
+    assertTrue(micGate.shouldAccept(pOverlap), "MonotonicPTSGate mic tracks PTS independently of sys")
+    micGate.recordAccepted(pOverlap)
+    assertTrue(sysGate.shouldAccept(p2), "MonotonicPTSGate sys accepts strictly increasing PTS")
+    sysGate.recordAccepted(p2)
+    assertTrue(!sysGate.shouldAccept(pOverlap), "MonotonicPTSGate sys rejects inverted PTS")
+    assertTrue(!sysGate.shouldAccept(.invalid), "MonotonicPTSGate rejects invalid PTS")
+    sysGate.reset()
+    assertTrue(sysGate.shouldAccept(p1), "MonotonicPTSGate accepts earlier PTS after reset")
+
+    // 11b. HotkeyManager rollback clears false-positive failedHotkeys (on main thread, matching AppKit/SwiftUI callers)
+    await MainActor.run {
+        let stubStatuses: [OSStatus] = [noErr, OSStatus(-9876), noErr, OSStatus(-9876), noErr]
+        var stubIdx = 0
+        let fakeRef = UnsafeMutableRawPointer.allocate(byteCount: 1, alignment: 1)
+        defer { fakeRef.deallocate() }
+        let hkMgr = HotkeyManager(
+            registerImpl: { _, _, _, _, _, outRef in
+                let st = stubStatuses[min(stubIdx, stubStatuses.count - 1)]
+                stubIdx += 1
+                if st == noErr {
+                    outRef.pointee = OpaquePointer(fakeRef)
+                }
+                return st
+            },
+            unregisterImpl: { _ in noErr },
+            installsCarbonHandler: false
+        )
+        let comboA = HotkeyCombo(keyCode: 0, modifiers: 2048)
+        let comboB = HotkeyCombo(keyCode: 1, modifiers: 2048)
+        assertTrue(hkMgr.register(id: .screenRecord, combo: comboA) {}, "HotkeyManager initial registration succeeds")
+        assertTrue(!hkMgr.failedHotkeys.contains(.screenRecord), "HotkeyManager initial success not failed")
+        // Next call fails new comboB, then rollback to comboA succeeds -> failedHotkeys must NOT stay set.
+        assertTrue(!hkMgr.register(id: .screenRecord, combo: comboB) {}, "HotkeyManager conflicting update returns false")
+        assertTrue(!hkMgr.failedHotkeys.contains(.screenRecord), "HotkeyManager successful rollback clears failedHotkeys")
+        // Unregister then fail initial registration with no rollback -> must mark failed.
+        hkMgr.unregister(id: .screenRecord)
+        assertTrue(!hkMgr.register(id: .screenRecord, combo: comboB) {}, "HotkeyManager failed initial registration returns false")
+        assertTrue(hkMgr.failedHotkeys.contains(.screenRecord), "HotkeyManager failed registration without rollback sets failedHotkeys")
+        assertTrue(hkMgr.register(id: .screenRecord, combo: comboA) {}, "HotkeyManager recovery registration succeeds")
+        assertTrue(!hkMgr.failedHotkeys.contains(.screenRecord), "HotkeyManager recovery registration clears failedHotkeys")
+    }
+
+    // 11c. IPCPayload spill-file round-trip for large selections + traversal rejection
+    let spillDir = tmpDir.appendingPathComponent("spill")
+    try fm.createDirectory(at: spillDir, withIntermediateDirectories: true)
+    let hugePaths = (0..<120).map { "/Users/example/Documents/very-deep-folder-name-\($0)/item-\($0).png" }
+    let largePayload = IPCPayload(action: .copyPath, targetDirectory: "/Users/example/Documents", selectedPaths: hugePaths, source: "test")
+    assertTrue((largePayload.toBase64URLString()?.count ?? 0) > IPCPayload.inlinePayloadThreshold, "Large IPC payload exceeds inline threshold")
+    let dispatchURL = largePayload.toDispatchURL(spillDirectory: spillDir)!
+    assertTrue(dispatchURL.absoluteString.contains("?f="), "Large IPC dispatch URL uses spill file reference")
+    let urlFilesBefore = (try? fm.contentsOfDirectory(atPath: spillDir.path)) ?? []
+    assertEqual(urlFilesBefore.count, 1, "Spill file created on disk for URL dispatch")
+    let decodedFromURL = IPCPayload.from(url: dispatchURL, searchDirectories: [spillDir])
+    assertEqual(decodedFromURL, largePayload, "Large IPC payload round-trips cleanly via URL spill file")
+    let urlFilesAfter = (try? fm.contentsOfDirectory(atPath: spillDir.path)) ?? []
+    assertEqual(urlFilesAfter.count, 0, "Spill file deleted after consumption via URL")
+
+    let distMsg = largePayload.toDistributedMessage(spillDirectory: spillDir)!
+    assertTrue(distMsg.hasPrefix(IPCPayload.distributedFilePrefix), "Large distributed IPC message uses spill file reference")
+    let decodedFromDist = IPCPayload.from(distributedMessage: distMsg, searchDirectories: [spillDir])
+    assertEqual(decodedFromDist, largePayload, "Large IPC payload round-trips cleanly via distributed spill file")
+    assertEqual((try? fm.contentsOfDirectory(atPath: spillDir.path))?.count ?? -1, 0, "Spill file deleted after distributed consumption")
+
+    assertTrue(!IPCPayload.isValidSpillID("../secret"), "Spill ID rejects parent traversal")
+    assertTrue(!IPCPayload.isValidSpillID("foo/bar"), "Spill ID rejects slashes")
+    let evilURL = URL(string: "rightclickpro://run?f=..%2Fsecret")!
+    assertTrue(IPCPayload.from(url: evilURL, searchDirectories: [spillDir]) == nil, "IPCPayload.from(url:) rejects traversal spill ID")
+
+    // 11d. FinderActionExecutor.resolvedNewFileURL preserves extensionless duplicates
+    let newFileDir = tmpDir.appendingPathComponent("newfiles")
+    try fm.createDirectory(at: newFileDir, withIntermediateDirectories: true)
+    let makefileURL = newFileDir.appendingPathComponent("Makefile")
+    try Data().write(to: makefileURL)
+    let resolvedMakefile = FinderActionExecutor.resolvedNewFileURL(in: newFileDir, rawName: "Makefile")
+    assertEqual(resolvedMakefile?.lastPathComponent, "Makefile 2", "Extensionless duplicate keeps no extension")
+
+    let noteURL = newFileDir.appendingPathComponent("notes.md")
+    try Data().write(to: noteURL)
+    let resolvedNote = FinderActionExecutor.resolvedNewFileURL(in: newFileDir, rawName: "notes.md")
+    assertEqual(resolvedNote?.lastPathComponent, "notes 2.md", "Normal duplicate preserves extension")
+
+    assertTrue(FinderActionExecutor.resolvedNewFileURL(in: newFileDir, rawName: "..") == nil, "Rejects .. filename")
+    assertTrue(FinderActionExecutor.resolvedNewFileURL(in: newFileDir, rawName: ".") == nil, "Rejects . filename")
+    assertTrue(FinderActionExecutor.resolvedNewFileURL(in: newFileDir, rawName: "a/b") == nil, "Rejects slash in filename")
+    assertTrue(FinderActionExecutor.resolvedNewFileURL(in: newFileDir, rawName: "   ") == nil, "Rejects blank filename")
+
+    // 12. v1.3.0 Route B regression tests
+
+    // 12a. Annotation resize handles (rect corner, Shift square, arrow endpoints)
+    var resizeRect = AnnotationItem(tool: .rectangle, startPoint: CGPoint(x: 100, y: 100), endPoint: CGPoint(x: 200, y: 160))
+    assertEqual(resizeRect.selectionHandles().count, 4, "Rectangle exposes 4 corner handles")
+    assertEqual(resizeRect.hitTestHandle(at: CGPoint(x: 204, y: 164), tolerance: 8), .bottomRight, "Hit-tests bottomRight handle")
+    resizeRect.resize(handle: .bottomRight, to: CGPoint(x: 250, y: 210), shiftHeld: false)
+    assertEqual(resizeRect.boundingRect, CGRect(x: 100, y: 100, width: 150, height: 110), "Corner resize expands rectangle accurately")
+    resizeRect.resize(handle: .bottomRight, to: CGPoint(x: 220, y: 180), shiftHeld: true)
+    assertTrue(abs(resizeRect.boundingRect.width - resizeRect.boundingRect.height) < 0.001, "Shift resize constrains rectangle to square")
+
+    var resizeArrow = AnnotationItem(tool: .arrow, startPoint: CGPoint(x: 10, y: 20), endPoint: CGPoint(x: 100, y: 20))
+    assertEqual(resizeArrow.selectionHandles().count, 2, "Arrow exposes 2 endpoint handles")
+    assertEqual(resizeArrow.hitTestHandle(at: CGPoint(x: 10, y: 20), tolerance: 8), .lineStart, "Hit-tests arrow lineStart handle")
+    resizeArrow.resize(handle: .lineEnd, to: CGPoint(x: 150, y: 80), shiftHeld: false)
+    assertEqual(resizeArrow.endPoint, CGPoint(x: 150, y: 80), "Arrow endpoint drag updates endPoint")
+
+    // 12b. Live filter cache smoke test + clear
+    AnnotationRenderer.clearFilterCache()
+    let previewCtx = CGContext(data: nil, width: sampleImg.width, height: sampleImg.height, bitsPerComponent: 8, bytesPerRow: 0, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    let cachedMosaicItem = AnnotationItem(tool: .mosaic, startPoint: CGPoint(x: 20, y: 20), endPoint: CGPoint(x: 120, y: 80), lineWidth: 3)
+    AnnotationRenderer.draw([cachedMosaicItem], in: previewCtx, baseImage: sampleImg, canvasSize: CGSize(width: sampleImg.width, height: sampleImg.height))
+    AnnotationRenderer.draw([cachedMosaicItem], in: previewCtx, baseImage: sampleImg, canvasSize: CGSize(width: sampleImg.width, height: sampleImg.height))
+    AnnotationRenderer.clearFilterCache()
+    assertTrue(previewCtx.makeImage() != nil, "Cached live mosaic preview renders cleanly")
+
+    // 12c. Disk-spooled GIFEncoder writes valid non-empty GIF
+    let spoolFrame1 = tmpDir.appendingPathComponent("spool_1.png")
+    let spoolFrame2 = tmpDir.appendingPathComponent("spool_2.png")
+    try ScreenCaptureEngine.writeImage(sampleImg, to: spoolFrame1, format: .png)
+    try ScreenCaptureEngine.writeImage(ocrImg, to: spoolFrame2, format: .png)
+    let spooledGIFURL = tmpDir.appendingPathComponent("spooled.gif")
+    try GIFEncoder.writeGIF(frameURLs: [spoolFrame1, spoolFrame2], fps: 5, quality: 0.8, to: spooledGIFURL)
+    let spooledGIFSize = (try? fm.attributesOfItem(atPath: spooledGIFURL.path)[.size] as? Int) ?? 0
+    assertTrue(spooledGIFSize > 0, "GIFEncoder disk-spooled write produces non-empty GIF (\(spooledGIFSize) bytes)")
+
+    // 12d. OCR geometric reading-order layout sorter
+    let shuffledBlocks = [
+        OCRTextBlock(text: "R2C2", boundingBox: CGRect(x: 0.55, y: 0.20, width: 0.2, height: 0.05)),
+        OCRTextBlock(text: "R1C2", boundingBox: CGRect(x: 0.55, y: 0.70, width: 0.2, height: 0.05)),
+        OCRTextBlock(text: "R2C1", boundingBox: CGRect(x: 0.10, y: 0.205, width: 0.2, height: 0.05)),
+        OCRTextBlock(text: "R1C1", boundingBox: CGRect(x: 0.10, y: 0.702, width: 0.2, height: 0.05)),
+    ]
+    assertEqual(OCRTextLayoutSorter.sortAndJoin(shuffledBlocks), "R1C1 R1C2\nR2C1 R2C2", "OCRTextLayoutSorter sorts 2x2 grid in reading order")
+
+    // 12e. Exact WxH selection resizing anchored at top-left and clamped to screen
+    let startSel = CGRect(x: 100, y: 200, width: 300, height: 200) // top-left = (100, 400)
+    let resizedExact = CoordinateMath.resizedSelectionRect(startSel, targetPixelWidth: 800, targetPixelHeight: 600, screenSize: CGSize(width: 1000, height: 800), scale: 2.0)
+    assertEqual(resizedExact, CGRect(x: 100, y: 100, width: 400, height: 300), "resizedSelectionRect converts px to pt and keeps top-left anchor")
+    let clampedExact = CoordinateMath.resizedSelectionRect(startSel, targetPixelWidth: 4000, targetPixelHeight: 3000, screenSize: CGSize(width: 1000, height: 800), scale: 2.0)
+    assertEqual(clampedExact, CGRect(x: 0, y: 0, width: 1000, height: 800), "resizedSelectionRect clamps to screen bounds")
+
+    print("\n🎉 All RightClickPro v1.3.0 core & regression tests PASSED!")
 }
 
 @main

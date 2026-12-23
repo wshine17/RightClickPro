@@ -110,6 +110,29 @@ public final class RecordingTimeline {
     }
 }
 
+/// Per-track monotonic timestamp gate so each audio stream enforces strictly increasing PTS independently.
+public struct MonotonicPTSGate: Equatable, Sendable {
+    public private(set) var lastPTS: CMTime = .invalid
+
+    public init() {}
+
+    public func shouldAccept(_ pts: CMTime) -> Bool {
+        guard pts.isValid else { return false }
+        if lastPTS.isValid && CMTimeCompare(pts, lastPTS) <= 0 {
+            return false
+        }
+        return true
+    }
+
+    public mutating func recordAccepted(_ pts: CMTime) {
+        lastPTS = pts
+    }
+
+    public mutating func reset() {
+        lastPTS = .invalid
+    }
+}
+
 public enum GIFEncoder {
     public static func writeGIF(frames: [CGImage], fps: Double, quality: Double = 0.8, to url: URL) throws {
         guard !frames.isEmpty else {
@@ -150,6 +173,52 @@ public enum GIFEncoder {
             throw NSError(domain: "GIFEncoder", code: 3, userInfo: [NSLocalizedDescriptionKey: "GIF 编码失败"])
         }
     }
+
+    /// Streams disk-spooled PNG frames one-by-one into the final GIF so peak memory stays minimal.
+    public static func writeGIF(frameURLs: [URL], fps: Double, quality: Double = 0.8, to url: URL) throws {
+        guard !frameURLs.isEmpty else {
+            throw NSError(domain: "GIFEncoder", code: 1, userInfo: [NSLocalizedDescriptionKey: "没有可编码的 GIF 帧"])
+        }
+        let dir = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        guard let destination = CGImageDestinationCreateWithURL(
+            url as CFURL,
+            "com.compuserve.gif" as CFString,
+            frameURLs.count,
+            nil
+        ) else {
+            throw NSError(domain: "GIFEncoder", code: 2, userInfo: [NSLocalizedDescriptionKey: "无法创建 GIF 文件写入器"])
+        }
+
+        let fileProperties: [CFString: Any] = [
+            kCGImagePropertyGIFDictionary: [
+                kCGImagePropertyGIFLoopCount: 0
+            ]
+        ]
+        CGImageDestinationSetProperties(destination, fileProperties as CFDictionary)
+
+        let delay = max(0.03, 1.0 / max(1.0, fps))
+        let clampedQuality = max(0.2, min(1.0, quality))
+        let frameProperties: [CFString: Any] = [
+            kCGImagePropertyGIFDictionary: [
+                kCGImagePropertyGIFDelayTime: delay,
+                kCGImagePropertyGIFUnclampedDelayTime: delay,
+            ],
+            kCGImageDestinationLossyCompressionQuality: clampedQuality,
+        ]
+        for frameURL in frameURLs {
+            autoreleasepool {
+                if let src = CGImageSourceCreateWithURL(frameURL as CFURL, nil),
+                   let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) {
+                    CGImageDestinationAddImage(destination, cg, frameProperties as CFDictionary)
+                }
+            }
+        }
+        guard CGImageDestinationFinalize(destination) else {
+            throw NSError(domain: "GIFEncoder", code: 3, userInfo: [NSLocalizedDescriptionKey: "GIF 编码失败"])
+        }
+    }
 }
 
 // MARK: - Recording Controller
@@ -158,7 +227,6 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
     public static let shared = ScreenRecorderController()
 
     private let minFreeDiskBytes: Int64 = 200 * 1024 * 1024 // 200 MB safety guard
-    private let gifMemoryBudgetBytes: Int64 = 180 * 1024 * 1024 // ~180 MB memory cap
     private let gifMaxFrames = 300
 
     private var stream: SCStream?
@@ -169,7 +237,10 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
     private var assetWriter: AVAssetWriter?
     private var videoInput: AVAssetWriterInput?
     private var pixelBufferAdaptor: AVAssetWriterInputPixelBufferAdaptor?
-    private var audioInput: AVAssetWriterInput?
+    private var systemAudioInput: AVAssetWriterInput?
+    private var microphoneAudioInput: AVAssetWriterInput?
+    private var systemAudioGate = MonotonicPTSGate()
+    private var microphoneAudioGate = MonotonicPTSGate()
 
     private let stateLock = NSLock()
     private var isRecording = false
@@ -191,9 +262,11 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
     private var uiTimer: Timer?
     private var countdownWorkItem: DispatchWorkItem?
 
-    // GIF state
-    private var gifFrames: [CGImage] = []
-    private var gifEstimatedMemoryBytes: Int64 = 0
+    // GIF disk-spooled state (keeps peak RAM minimal during long recordings)
+    private let gifSpoolBudgetBytes: Int64 = 180 * 1024 * 1024 // ~180 MB disk spool cap
+    private var gifSpoolDir: URL?
+    private var gifFrameURLs: [URL] = []
+    private var gifSpoolDiskBytes: Int64 = 0
     private var gifFPS: Double = 10.0
     private var gifMaxWidth: Int = 960
     private var gifQuality: Double = 0.8
@@ -401,13 +474,25 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
             }
         }
 
-        let includeAnyAudio = captureSystemAudio || micEnabled
         if format == .mp4 {
-            try self.prepareAssetWriter(url: targetURL, width: dims.width, height: dims.height, includeAudio: includeAnyAudio)
+            try self.prepareAssetWriter(
+                url: targetURL,
+                width: dims.width,
+                height: dims.height,
+                includeSystemAudio: captureSystemAudio,
+                includeMicrophone: micEnabled
+            )
         } else {
+            let spoolDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("rcp-gif-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: spoolDir, withIntermediateDirectories: true)
             self.writerQueue.sync {
-                self.gifFrames.removeAll()
-                self.gifEstimatedMemoryBytes = 0
+                if let oldDir = self.gifSpoolDir {
+                    try? FileManager.default.removeItem(at: oldDir)
+                }
+                self.gifSpoolDir = spoolDir
+                self.gifFrameURLs.removeAll()
+                self.gifSpoolDiskBytes = 0
                 self.lastGIFFrameTime = 0
             }
         }
@@ -416,6 +501,8 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
             self.sessionStarted = false
             self.timeline.reset()
             self.lastVideoPTS = .invalid
+            self.systemAudioGate.reset()
+            self.microphoneAudioGate.reset()
         }
         self.elapsedSeconds = 0
 
@@ -445,7 +532,25 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
         stateLock.unlock()
     }
 
-    private func prepareAssetWriter(url: URL, width: Int, height: Int, includeAudio: Bool) throws {
+    private func makeAudioWriterInput() -> AVAssetWriterInput {
+        let audioSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVNumberOfChannelsKey: 2,
+            AVSampleRateKey: 48_000,
+            AVEncoderBitRateKey: 128_000,
+        ]
+        let input = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
+        input.expectsMediaDataInRealTime = true
+        return input
+    }
+
+    private func prepareAssetWriter(
+        url: URL,
+        width: Int,
+        height: Int,
+        includeSystemAudio: Bool,
+        includeMicrophone: Bool
+    ) throws {
         try? FileManager.default.removeItem(at: url)
         let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
 
@@ -477,19 +582,21 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
         }
         writer.add(vInput)
 
-        var aInput: AVAssetWriterInput?
-        if includeAudio {
-            let audioSettings: [String: Any] = [
-                AVFormatIDKey: kAudioFormatMPEG4AAC,
-                AVNumberOfChannelsKey: 2,
-                AVSampleRateKey: 48_000,
-                AVEncoderBitRateKey: 128_000,
-            ]
-            let ai = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
-            ai.expectsMediaDataInRealTime = true
-            if writer.canAdd(ai) {
-                writer.add(ai)
-                aInput = ai
+        var sysInput: AVAssetWriterInput?
+        if includeSystemAudio {
+            let input = makeAudioWriterInput()
+            if writer.canAdd(input) {
+                writer.add(input)
+                sysInput = input
+            }
+        }
+
+        var micInput: AVAssetWriterInput?
+        if includeMicrophone {
+            let input = makeAudioWriterInput()
+            if writer.canAdd(input) {
+                writer.add(input)
+                micInput = input
             }
         }
 
@@ -500,7 +607,8 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
         self.assetWriter = writer
         self.videoInput = vInput
         self.pixelBufferAdaptor = adaptor
-        self.audioInput = aInput
+        self.systemAudioInput = sysInput
+        self.microphoneAudioInput = micInput
     }
 
     // MARK: - Sample Buffer Handling (Unified A/V Clock)
@@ -530,21 +638,31 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
 
             if currentFormat == .gif {
                 let now = CACurrentMediaTime()
-                if now - lastGIFFrameTime >= (1.0 / gifFPS) {
+                if now - lastGIFFrameTime >= (1.0 / gifFPS), let spoolDir = gifSpoolDir {
                     lastGIFFrameTime = now
-                    let ci = CIImage(cvPixelBuffer: pixelBuffer)
-                    if let cg = ciContext.createCGImage(ci, from: ci.extent) {
-                        let scaled = RecordingMath.downscaleIfNeeded(cg, maxWidth: gifMaxWidth)
-                        let bytes = Int64(scaled.bytesPerRow * scaled.height)
-                        gifFrames.append(scaled)
-                        gifEstimatedMemoryBytes += bytes
-
-                        // Auto-stop cleanly when frame limit OR memory budget is reached (fixes old timer-keeps-running bug).
-                        if gifFrames.count >= gifMaxFrames || gifEstimatedMemoryBytes >= gifMemoryBudgetBytes {
-                            DispatchQueue.main.async {
-                                ToastHUD.show("GIF 已达录制上限，正在自动保存…", duration: 2.0)
-                                self.stopRecording(cancel: false)
+                    var reachedLimit = false
+                    autoreleasepool {
+                        let ci = CIImage(cvPixelBuffer: pixelBuffer)
+                        if let cg = ciContext.createCGImage(ci, from: ci.extent) {
+                            let scaled = RecordingMath.downscaleIfNeeded(cg, maxWidth: gifMaxWidth)
+                            let frameURL = spoolDir.appendingPathComponent(String(format: "frame-%04d.png", gifFrameURLs.count))
+                            if let dest = CGImageDestinationCreateWithURL(frameURL as CFURL, "public.png" as CFString, 1, nil) {
+                                CGImageDestinationAddImage(dest, scaled, nil)
+                                if CGImageDestinationFinalize(dest) {
+                                    let fileSize = ((try? FileManager.default.attributesOfItem(atPath: frameURL.path)[.size] as? NSNumber)?.int64Value) ?? 0
+                                    gifFrameURLs.append(frameURL)
+                                    gifSpoolDiskBytes += fileSize
+                                    if gifFrameURLs.count >= gifMaxFrames || gifSpoolDiskBytes >= gifSpoolBudgetBytes {
+                                        reachedLimit = true
+                                    }
+                                }
                             }
+                        }
+                    }
+                    if reachedLimit {
+                        DispatchQueue.main.async {
+                            ToastHUD.show("GIF 已达录制上限，正在自动保存…", duration: 2.0)
+                            self.stopRecording(cancel: false)
                         }
                     }
                 }
@@ -564,12 +682,23 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
                     lastVideoPTS = adjustedPTS
                 }
             }
-        } else {
-            // Audio or Microphone track: subtract the exact same pause duration via CMSampleBufferCreateCopyWithNewTiming.
-            guard currentFormat == .mp4, sessionStarted, let aInput = audioInput, aInput.isReadyForMoreMediaData else { return }
-            guard let adjustedPTS = timeline.adjustedPTS(for: rawPTS) else { return }
+        } else if type == .audio {
+            // System audio track: subtract the exact same pause duration via independent monotonic PTS gate.
+            guard currentFormat == .mp4, sessionStarted, let sysInput = systemAudioInput, sysInput.isReadyForMoreMediaData else { return }
+            guard let adjustedPTS = timeline.adjustedPTS(for: rawPTS), systemAudioGate.shouldAccept(adjustedPTS) else { return }
             let adjustedSample = retimedAudioBuffer(sampleBuffer, newPTS: adjustedPTS) ?? sampleBuffer
-            aInput.append(adjustedSample)
+            if sysInput.append(adjustedSample) {
+                systemAudioGate.recordAccepted(adjustedPTS)
+            }
+        } else {
+            if #available(macOS 15.0, *), type == .microphone {
+                guard currentFormat == .mp4, sessionStarted, let micInput = microphoneAudioInput, micInput.isReadyForMoreMediaData else { return }
+                guard let adjustedPTS = timeline.adjustedPTS(for: rawPTS), microphoneAudioGate.shouldAccept(adjustedPTS) else { return }
+                let adjustedSample = retimedAudioBuffer(sampleBuffer, newPTS: adjustedPTS) ?? sampleBuffer
+                if micInput.append(adjustedSample) {
+                    microphoneAudioGate.recordAccepted(adjustedPTS)
+                }
+            }
         }
     }
 
@@ -654,13 +783,15 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
     private func finalizeMP4(url: URL?, cancel: Bool, completion: (() -> Void)?) {
         let writer = assetWriter
         let vInput = videoInput
-        let aInput = audioInput
+        let sysInput = systemAudioInput
+        let micInput = microphoneAudioInput
         let didStart = sessionStarted
 
         assetWriter = nil
         videoInput = nil
         pixelBufferAdaptor = nil
-        audioInput = nil
+        systemAudioInput = nil
+        microphoneAudioInput = nil
 
         if cancel || !didStart {
             writer?.cancelWriting()
@@ -674,7 +805,8 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
         }
 
         vInput?.markAsFinished()
-        aInput?.markAsFinished()
+        sysInput?.markAsFinished()
+        micInput?.markAsFinished()
         writer?.finishWriting {
             let status = writer?.status ?? .failed
             let errorDesc = writer?.error?.localizedDescription
@@ -710,13 +842,16 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
     }
 
     private func finalizeGIF(url: URL?, cancel: Bool, completion: (() -> Void)?) {
-        let frames = gifFrames
+        let frameURLs = gifFrameURLs
+        let spoolDir = gifSpoolDir
         let fps = gifFPS
         let quality = gifQuality
-        gifFrames.removeAll()
-        gifEstimatedMemoryBytes = 0
+        gifFrameURLs.removeAll()
+        gifSpoolDir = nil
+        gifSpoolDiskBytes = 0
 
-        if cancel || frames.isEmpty {
+        if cancel || frameURLs.isEmpty {
+            if let dir = spoolDir { try? FileManager.default.removeItem(at: dir) }
             resetStateFlags()
             DispatchQueue.main.async {
                 ToastHUD.show(cancel ? "已取消 GIF 录制" : "未捕获到有效帧")
@@ -726,17 +861,23 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
         }
 
         guard let url = url else {
+            if let dir = spoolDir { try? FileManager.default.removeItem(at: dir) }
             resetStateFlags()
             DispatchQueue.main.async { completion?() }
             return
         }
 
         DispatchQueue.main.async {
-            ToastHUD.show("正在编码 GIF（\(frames.count) 帧）…", duration: 2.5)
+            ToastHUD.show("正在编码 GIF（\(frameURLs.count) 帧）…", duration: 2.5)
         }
         DispatchQueue.global(qos: .userInitiated).async {
+            defer {
+                if let dir = spoolDir {
+                    try? FileManager.default.removeItem(at: dir)
+                }
+            }
             do {
-                try GIFEncoder.writeGIF(frames: frames, fps: fps, quality: quality, to: url)
+                try GIFEncoder.writeGIF(frameURLs: frameURLs, fps: fps, quality: quality, to: url)
                 self.resetStateFlags()
                 DispatchQueue.main.async {
                     if AppConfigStore.load().screenshot.playSound { ScreenCaptureEngine.playCaptureSound() }
@@ -778,7 +919,14 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
         assetWriter = nil
         videoInput = nil
         pixelBufferAdaptor = nil
-        audioInput = nil
+        systemAudioInput = nil
+        microphoneAudioInput = nil
+        if let dir = gifSpoolDir {
+            try? FileManager.default.removeItem(at: dir)
+            gifSpoolDir = nil
+        }
+        gifFrameURLs.removeAll()
+        gifSpoolDiskBytes = 0
         resetStateFlags()
     }
 
@@ -814,9 +962,9 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
     private func updateControlBar(paused: Bool) {
         var extraText: String?
         if currentFormat == .gif {
-            let remainingFrames = max(0, gifMaxFrames - gifFrames.count)
+            let remainingFrames = max(0, gifMaxFrames - gifFrameURLs.count)
             let remainingSec = Int((Double(remainingFrames) / max(1.0, gifFPS)).rounded(.down))
-            let estMB = Double(gifEstimatedMemoryBytes) / (1024.0 * 1024.0) * 0.16 // rough GIF compression ratio
+            let estMB = Double(gifSpoolDiskBytes) / (1024.0 * 1024.0) * 0.45 // rough PNG-spool -> GIF ratio
             extraText = String(format: "剩 %ds · ~%.1fMB", remainingSec, estMB)
         }
         controlBarWindow?.updateState(elapsed: elapsedSeconds, paused: paused, extraInfo: extraText)

@@ -478,6 +478,23 @@ public final class FinderActionExecutor: @unchecked Sendable {
         }
     }
 
+    /// Resolves a user-entered filename inside `directory`, preserving extensionless duplicates (e.g. `Makefile` -> `Makefile 2`).
+    public static func resolvedNewFileURL(in directory: URL, rawName: String) -> URL? {
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("/"), trimmed != "..", trimmed != "." else {
+            return nil
+        }
+        let fileURL = directory.appendingPathComponent(trimmed)
+        if FileManager.default.fileExists(atPath: fileURL.path) {
+            return uniqueFileURL(
+                in: directory,
+                baseName: fileURL.deletingPathExtension().lastPathComponent,
+                ext: fileURL.pathExtension
+            )
+        }
+        return fileURL
+    }
+
     private func promptForNewFileName(in directory: URL) {
         let alert = NSAlert()
         alert.messageText = "新建文件"
@@ -492,27 +509,13 @@ public final class FinderActionExecutor: @unchecked Sendable {
         alert.window.initialFirstResponder = input
 
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        let rawName = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !rawName.isEmpty, !rawName.contains("/"), rawName != "..", rawName != "." else {
+        guard let finalURL = Self.resolvedNewFileURL(in: directory, rawName: input.stringValue) else {
             ToastHUD.show("文件名不合法")
             return
         }
-
-        let fileURL = directory.appendingPathComponent(rawName)
-        let ext = fileURL.pathExtension.lowercased()
+        let ext = finalURL.pathExtension.lowercased()
         let config = AppConfigStore.load()
         let matchingTemplate = config.finder.newFileTemplates.first { $0.fileExtension.lowercased() == ext }
-
-        let finalURL: URL
-        if fm.fileExists(atPath: fileURL.path) {
-            finalURL = Self.uniqueFileURL(
-                in: directory,
-                baseName: fileURL.deletingPathExtension().lastPathComponent,
-                ext: ext.isEmpty ? "txt" : ext
-            )
-        } else {
-            finalURL = fileURL
-        }
 
         fileQueue.async {
             do {

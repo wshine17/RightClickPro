@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
+export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
 SDK="$(xcrun --show-sdk-path)"
 TARGET="arm64-apple-macosx14.0"
 
@@ -129,14 +129,47 @@ cp "$ROOT/Resources/Extension-Info.plist" "$STAGE_APPEX/Contents/Info.plist"
 echo -n "APPL????" > "$STAGE_APP/Contents/PkgInfo"
 echo -n "XPC!????" > "$STAGE_APPEX/Contents/PkgInfo"
 
-echo "==> 执行 Ad-hoc 代码签名（先 .appex，再 .app）"
-codesign --force --sign - \
-  --entitlements "$ROOT/Resources/Extension.entitlements" \
-  "$STAGE_APPEX"
+SIGN_IDENTITY=""
+if [ -n "${CODESIGN_IDENTITY:-}" ]; then
+  SIGN_IDENTITY="$CODESIGN_IDENTITY"
+elif [ -f "$ROOT/.codesign-identity" ]; then
+  while IFS= read -r line || [ -n "$line" ]; do
+    trimmed="$(echo "$line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    if [ -n "$trimmed" ] && [[ "$trimmed" != \#* ]]; then
+      SIGN_IDENTITY="$trimmed"
+      break
+    fi
+  done < "$ROOT/.codesign-identity"
+fi
 
-codesign --force --sign - \
-  --entitlements "$ROOT/Resources/App.entitlements" \
-  "$STAGE_APP"
+if [ -z "$SIGN_IDENTITY" ]; then
+  if security find-identity -v -p codesigning 2>/dev/null | grep -Fq '"RightClickPro Local Dev"'; then
+    SIGN_IDENTITY="RightClickPro Local Dev"
+  else
+    SIGN_IDENTITY="-"
+  fi
+fi
+
+if [ "$SIGN_IDENTITY" = "-" ]; then
+  echo "==> 执行 Ad-hoc 代码签名（先 .appex，再 .app）"
+  echo "    提示：每次重编译会变更 cdhash 并可能使屏幕录制权限失效；可运行 Scripts/setup_local_signing.sh 或设置 CODESIGN_IDENTITY 使用本地证书固定签名。"
+  codesign --force --sign - \
+    --entitlements "$ROOT/Resources/Extension.entitlements" \
+    "$STAGE_APPEX"
+
+  codesign --force --sign - \
+    --entitlements "$ROOT/Resources/App.entitlements" \
+    "$STAGE_APP"
+else
+  echo "==> 使用代码签名证书「$SIGN_IDENTITY」签名（先 .appex，再 .app）"
+  codesign --force --sign "$SIGN_IDENTITY" --timestamp=none \
+    --entitlements "$ROOT/Resources/Extension.entitlements" \
+    "$STAGE_APPEX"
+
+  codesign --force --sign "$SIGN_IDENTITY" --timestamp=none \
+    --entitlements "$ROOT/Resources/App.entitlements" \
+    "$STAGE_APP"
+fi
 
 echo "==> 校验临时产物代码签名"
 codesign --verify --deep --strict --verbose=2 "$STAGE_APP"

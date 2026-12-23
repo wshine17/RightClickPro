@@ -55,6 +55,64 @@ public enum OCRTextFormatter {
     }
 }
 
+// MARK: - Geometric Layout Sorter (Pure, Testable)
+
+public struct OCRTextBlock: Equatable, Sendable {
+    public let text: String
+    /// Vision normalized bounding box (origin bottom-left, 0...1).
+    public let boundingBox: CGRect
+
+    public init(text: String, boundingBox: CGRect) {
+        self.text = text
+        self.boundingBox = boundingBox
+    }
+}
+
+public enum OCRTextLayoutSorter {
+    /// Sorts Vision text observations in natural reading order: top-to-bottom rows, left-to-right within each row.
+    public static func sortAndJoin(_ blocks: [OCRTextBlock]) -> String {
+        let nonEmpty = blocks.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard !nonEmpty.isEmpty else { return "" }
+
+        let initial = nonEmpty.sorted { lhs, rhs in
+            if abs(lhs.boundingBox.midY - rhs.boundingBox.midY) > 0.001 {
+                return lhs.boundingBox.midY > rhs.boundingBox.midY
+            }
+            return lhs.boundingBox.minX < rhs.boundingBox.minX
+        }
+
+        struct Row {
+            var blocks: [OCRTextBlock]
+            var avgMidY: CGFloat {
+                blocks.reduce(0) { $0 + $1.boundingBox.midY } / CGFloat(max(1, blocks.count))
+            }
+            var avgHeight: CGFloat {
+                blocks.reduce(0) { $0 + $1.boundingBox.height } / CGFloat(max(1, blocks.count))
+            }
+        }
+
+        var rows: [Row] = []
+        for block in initial {
+            if let idx = rows.firstIndex(where: { row in
+                let threshold = max(0.012, min(block.boundingBox.height, row.avgHeight) * 0.55)
+                return abs(block.boundingBox.midY - row.avgMidY) <= threshold
+            }) {
+                rows[idx].blocks.append(block)
+            } else {
+                rows.append(Row(blocks: [block]))
+            }
+        }
+
+        rows.sort { $0.avgMidY > $1.avgMidY }
+        return rows.map { row in
+            row.blocks
+                .sorted { $0.boundingBox.minX < $1.boundingBox.minX }
+                .map { $0.text }
+                .joined(separator: " ")
+        }.joined(separator: "\n")
+    }
+}
+
 // MARK: - Offline OCR & Barcode Engine
 
 public struct OCRScanResult: Sendable {
@@ -78,6 +136,7 @@ public enum OCRService {
                 textReq.recognitionLevel = .accurate
                 textReq.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
                 textReq.usesLanguageCorrection = true
+                textReq.automaticallyDetectsLanguage = true
 
                 let barcodeReq = VNDetectBarcodesRequest()
 
@@ -85,7 +144,11 @@ public enum OCRService {
                 do {
                     try handler.perform([textReq, barcodeReq])
                     if let obs = textReq.results {
-                        recognizedText = obs.compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
+                        let blocks: [OCRTextBlock] = obs.compactMap { item in
+                            guard let text = item.topCandidates(1).first?.string else { return nil }
+                            return OCRTextBlock(text: text, boundingBox: item.boundingBox)
+                        }
+                        recognizedText = OCRTextLayoutSorter.sortAndJoin(blocks)
                     }
                     if let bObs = barcodeReq.results {
                         barcodePayloads = bObs.compactMap { $0.payloadStringValue }.filter { !$0.isEmpty }

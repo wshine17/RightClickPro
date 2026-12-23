@@ -83,7 +83,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func handleDistributedIPC(_ notification: Notification) {
         guard let encoded = notification.object as? String,
-              let payload = IPCPayload.from(base64URL: encoded)
+              let payload = IPCPayload.from(distributedMessage: encoded)
         else {
             return
         }

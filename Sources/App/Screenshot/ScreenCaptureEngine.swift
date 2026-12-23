@@ -43,6 +43,24 @@ public enum CoordinateMath {
         let n = topLeftRect.standardized
         return CGRect(x: n.minX, y: viewHeight - n.maxY, width: n.width, height: n.height)
     }
+
+    /// Resizes a selection rect (AppKit bottom-left coords) to exact pixel dimensions anchored at top-left, clamped to screen bounds.
+    public static func resizedSelectionRect(
+        _ current: CGRect,
+        targetPixelWidth: Int,
+        targetPixelHeight: Int,
+        screenSize: CGSize,
+        scale: CGFloat
+    ) -> CGRect {
+        let safeScale = max(1, scale)
+        let clampedPxW = max(8, targetPixelWidth)
+        let clampedPxH = max(8, targetPixelHeight)
+        let ptW = min(screenSize.width, CGFloat(clampedPxW) / safeScale)
+        let ptH = min(screenSize.height, CGFloat(clampedPxH) / safeScale)
+        let newX = min(max(0, current.minX), max(0, screenSize.width - ptW))
+        let newY = min(max(0, current.maxY - ptH), max(0, screenSize.height - ptH))
+        return CGRect(x: newX, y: newY, width: ptW, height: ptH)
+    }
 }
 
 // MARK: - Models
@@ -122,18 +140,63 @@ public enum ScreenCaptureEngine {
     // Reuse display filters during a burst of captures. Never cache the desktop
     // pixels or the z-order. Refresh immediately on display changes or failure.
     @MainActor private static var cachedFilters: (screens: [Screen], until: TimeInterval, items: [CGDirectDisplayID: SCContentFilter])?
+    @MainActor private static var screenObserverInstalled = false
+
+    @MainActor
+    private static func installScreenChangeObserverIfNeeded() {
+        guard !screenObserverInstalled else { return }
+        screenObserverInstalled = true
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            MainActor.assumeIsolated {
+                cachedFilters = nil
+            }
+        }
+    }
+
+    @MainActor
+    private static func currentScreens() -> [Screen] {
+        NSScreen.screens.compactMap { screen -> Screen? in
+            guard let id = displayID(for: screen) else { return nil }
+            return Screen(id: id, frame: screen.frame, scale: screen.backingScaleFactor)
+        }
+    }
+
+    @MainActor
+    public static func displayFilter(for displayID: CGDirectDisplayID) async throws -> SCContentFilter {
+        installScreenChangeObserverIfNeeded()
+        let screens = currentScreens()
+        guard !screens.isEmpty else { throw ScreenCaptureError.noDisplaysFound }
+        if let cached = cachedFilters, cached.screens == screens,
+           cached.until > ProcessInfo.processInfo.systemUptime,
+           let filter = cached.items[displayID] {
+            return filter
+        }
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        let own = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
+        var filters: [CGDirectDisplayID: SCContentFilter] = [:]
+        for screen in content.displays {
+            filters[screen.displayID] = SCContentFilter(display: screen, excludingApplications: own, exceptingWindows: [])
+        }
+        cachedFilters = (screens, ProcessInfo.processInfo.systemUptime + 12, filters)
+        guard let filter = filters[displayID] else {
+            throw ScreenCaptureError.noDisplaysFound
+        }
+        return filter
+    }
 
     @MainActor
     public static func captureAllDisplays() async throws -> [CapturedDisplay] {
+        installScreenChangeObserverIfNeeded()
         guard hasScreenRecordingPermission() else {
             cachedFilters = nil
             requestScreenRecordingPermission()
             throw ScreenCaptureError.permissionDenied
         }
-        let screens = NSScreen.screens.compactMap { screen -> Screen? in
-            guard let id = displayID(for: screen) else { return nil }
-            return Screen(id: id, frame: screen.frame, scale: screen.backingScaleFactor)
-        }
+        let screens = currentScreens()
         guard !screens.isEmpty else { throw ScreenCaptureError.noDisplaysFound }
         if let cached = cachedFilters, cached.screens == screens,
            cached.until > ProcessInfo.processInfo.systemUptime {

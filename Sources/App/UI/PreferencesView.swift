@@ -14,7 +14,8 @@ public final class PreferencesWindowController: NSWindowController {
             backing: .buffered,
             defer: false
         )
-        window.title = "RightClickPro v1.1 偏好设置"
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.2.1"
+        window.title = "RightClickPro v\(version) 偏好设置"
         window.center()
         window.isReleasedWhenClosed = false
         super.init(window: window)
@@ -49,19 +50,59 @@ final class PreferencesViewModel: ObservableObject {
     @Published var extensionStatusText: String = "检测中…"
     @Published var historyUsageText: String = "0 KB"
     @Published var historyCount: Int = 0
+    @Published var pinCount: Int = 0
+    @Published var clickThroughPinCount: Int = 0
+    @Published var pinsAreHidden: Bool = false
     @Published var launchAtLoginEnabled: Bool = false
+    private var pinStateObserver: NSObjectProtocol?
 
     init() {
         self.config = AppConfigStore.load()
         self.launchAtLoginEnabled = (SMAppService.mainApp.status == .enabled)
+        pinStateObserver = NotificationCenter.default.addObserver(
+            forName: PinWindowManager.stateDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.refreshPinStats()
+        }
         refreshPermissions()
         refreshHistoryStats()
+        refreshPinStats()
+    }
+
+    deinit {
+        if let token = pinStateObserver {
+            NotificationCenter.default.removeObserver(token)
+        }
     }
 
     func reload() {
         AppConfigStore.invalidateCache()
         config = AppConfigStore.load()
         launchAtLoginEnabled = (SMAppService.mainApp.status == .enabled)
+        refreshPinStats()
+    }
+
+    func refreshPinStats() {
+        pinCount = PinWindowManager.shared.count
+        clickThroughPinCount = PinWindowManager.shared.clickThroughCount
+        pinsAreHidden = PinWindowManager.shared.areAllHidden
+    }
+
+    func disableAllPinClickThrough() {
+        PinWindowManager.shared.disableClickThroughOnAll()
+        refreshPinStats()
+    }
+
+    func toggleHideAllPins() {
+        PinWindowManager.shared.toggleHideAll()
+        refreshPinStats()
+    }
+
+    func closeAllPins() {
+        PinWindowManager.shared.closeAll()
+        refreshPinStats()
     }
 
     @discardableResult
@@ -500,6 +541,17 @@ private struct SaveAndPrivacyTab: View {
                     .onChange(of: viewModel.config.pin.doubleClickToClose) { _, _ in viewModel.save() }
                 Toggle("贴图靠近屏幕边缘自动吸附", isOn: $viewModel.config.pin.snapToScreenEdges)
                     .onChange(of: viewModel.config.pin.snapToScreenEdges) { _, _ in viewModel.save() }
+
+                HStack(spacing: 8) {
+                    Text("当前贴图：\(viewModel.pinCount) 张（穿透中 \(viewModel.clickThroughPinCount) 张）")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Button("关闭全部穿透") { viewModel.disableAllPinClickThrough() }
+                        .disabled(viewModel.clickThroughPinCount == 0)
+                    Button("关闭全部贴图") { viewModel.closeAllPins() }
+                        .disabled(viewModel.pinCount == 0)
+                }
             }
         }
         .formStyle(.grouped)
@@ -665,9 +717,10 @@ private struct HotkeyRecorderRow: View {
     let defaultCombo: HotkeyCombo
     let onSelect: (HotkeyCombo) -> Void
     @ObservedObject private var recorder = HotkeyRecorderCenter.shared
+    @ObservedObject private var hotkeyManager = HotkeyManager.shared
 
     private var isRecording: Bool { recorder.recordingID == id }
-    private var hasConflict: Bool { HotkeyManager.shared.failedHotkeys.contains(hotkeyID) }
+    private var hasConflict: Bool { hotkeyManager.failedHotkeys.contains(hotkeyID) }
 
     var body: some View {
         HStack(spacing: 8) {
@@ -891,6 +944,18 @@ private struct PermissionsAndSystemTab: View {
                 ))
                 Toggle("隐藏顶部菜单栏图标（隐藏后重新打开 App 即可进入设置）", isOn: $viewModel.config.screenshot.hideMenuBarIcon)
                     .onChange(of: viewModel.config.screenshot.hideMenuBarIcon) { _, _ in viewModel.save() }
+                if viewModel.clickThroughPinCount > 0 {
+                    HStack {
+                        Image(systemName: "cursorarrow.click")
+                            .foregroundColor(.orange)
+                        Text("检测到 \(viewModel.clickThroughPinCount) 张贴图开启了鼠标穿透")
+                            .font(.caption)
+                        Spacer()
+                        Button("关闭 \(viewModel.clickThroughPinCount) 张贴图鼠标穿透") {
+                            viewModel.disableAllPinClickThrough()
+                        }
+                    }
+                }
             }
 
             Section("配置管理") {

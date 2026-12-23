@@ -200,16 +200,16 @@ public class FinderSyncPrincipal: FIFinderSync {
 
     private func dispatchToMainApp(_ payload: IPCPayload) {
         let isRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: "com.local.RightClickPro").isEmpty
-        if isRunning, let encoded = payload.toBase64URLString() {
+        if isRunning, let message = payload.toDistributedMessage() {
             DistributedNotificationCenter.default().postNotificationName(
                 IPCPayload.distributedNotificationName,
-                object: encoded,
+                object: message,
                 userInfo: nil,
                 deliverImmediately: true
             )
             return
         }
-        if let url = payload.toURL() {
+        if let url = payload.toDispatchURL() {
             NSWorkspace.shared.open(url)
         }
     }

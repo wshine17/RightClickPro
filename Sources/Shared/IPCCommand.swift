@@ -62,7 +62,62 @@ public struct IPCPayload: Codable, Equatable, Sendable {
     public static let urlScheme = "rightclickpro"
     public static let urlHost = "run"
     public static let queryItemName = "d"
+    public static let fileQueryItemName = "f"
+    public static let distributedFilePrefix = "file:"
+    public static let inlinePayloadThreshold = 4096
     public static let distributedNotificationName = Notification.Name("com.local.RightClickPro.ipc.command")
+
+    public static func finderExtensionTempDirectory() -> URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Containers/com.local.RightClickPro.FinderSync/Data/tmp", isDirectory: true)
+    }
+
+    public static func isValidSpillID(_ value: String) -> Bool {
+        UUID(uuidString: value) != nil
+    }
+
+    private static func spillFileURL(for id: String, in directory: URL) -> URL {
+        directory.appendingPathComponent("rcp-ipc-\(id).json", isDirectory: false)
+    }
+
+    public func writeSpillFile(in directory: URL? = nil) -> String? {
+        let dir = directory ?? FileManager.default.temporaryDirectory
+        let id = UUID().uuidString
+        let target = Self.spillFileURL(for: id, in: dir)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let data = try JSONEncoder().encode(self)
+            try data.write(to: target, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
+            return id
+        } catch {
+            return nil
+        }
+    }
+
+    public static func consumeSpillFile(id: String, searchDirectories: [URL]? = nil) -> IPCPayload? {
+        guard isValidSpillID(id) else { return nil }
+        let fm = FileManager.default
+        let dirs = searchDirectories ?? [finderExtensionTempDirectory(), fm.temporaryDirectory]
+        for dir in dirs {
+            let candidate = spillFileURL(for: id, in: dir)
+            guard fm.fileExists(atPath: candidate.path) else { continue }
+            guard let vals = try? candidate.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                  vals.isRegularFile == true,
+                  vals.isSymbolicLink != true
+            else {
+                continue
+            }
+            defer { try? fm.removeItem(at: candidate) }
+            guard let data = try? Data(contentsOf: candidate),
+                  let payload = try? JSONDecoder().decode(IPCPayload.self, from: data)
+            else {
+                return nil
+            }
+            return payload
+        }
+        return nil
+    }
 
     public func toBase64URLString() -> String? {
         let encoder = JSONEncoder()
@@ -100,15 +155,54 @@ public struct IPCPayload: Codable, Equatable, Sendable {
         return components.url
     }
 
-    public static func from(url: URL) -> IPCPayload? {
+    public func toDispatchURL(spillDirectory: URL? = nil) -> URL? {
+        guard let base64url = toBase64URLString() else { return nil }
+        if base64url.count > Self.inlinePayloadThreshold,
+           let id = writeSpillFile(in: spillDirectory) {
+            var components = URLComponents()
+            components.scheme = Self.urlScheme
+            components.host = Self.urlHost
+            components.queryItems = [URLQueryItem(name: Self.fileQueryItemName, value: id)]
+            return components.url
+        }
+        var components = URLComponents()
+        components.scheme = Self.urlScheme
+        components.host = Self.urlHost
+        components.queryItems = [URLQueryItem(name: Self.queryItemName, value: base64url)]
+        return components.url
+    }
+
+    public func toDistributedMessage(spillDirectory: URL? = nil) -> String? {
+        guard let base64url = toBase64URLString() else { return nil }
+        if base64url.count > Self.inlinePayloadThreshold,
+           let id = writeSpillFile(in: spillDirectory) {
+            return Self.distributedFilePrefix + id
+        }
+        return base64url
+    }
+
+    public static func from(url: URL, searchDirectories: [URL]? = nil) -> IPCPayload? {
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               components.scheme?.lowercased() == Self.urlScheme,
-              components.host?.lowercased() == Self.urlHost,
-              let rawValue = components.queryItems?.first(where: { $0.name == Self.queryItemName })?.value
+              components.host?.lowercased() == Self.urlHost
         else {
             return nil
         }
+        if let fileID = components.queryItems?.first(where: { $0.name == Self.fileQueryItemName })?.value {
+            return consumeSpillFile(id: fileID, searchDirectories: searchDirectories)
+        }
+        guard let rawValue = components.queryItems?.first(where: { $0.name == Self.queryItemName })?.value else {
+            return nil
+        }
         return from(base64URL: rawValue)
+    }
+
+    public static func from(distributedMessage raw: String, searchDirectories: [URL]? = nil) -> IPCPayload? {
+        if raw.hasPrefix(Self.distributedFilePrefix) {
+            let id = String(raw.dropFirst(Self.distributedFilePrefix.count))
+            return consumeSpillFile(id: id, searchDirectories: searchDirectories)
+        }
+        return from(base64URL: raw)
     }
 }
 

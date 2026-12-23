@@ -3,23 +3,31 @@ import CoreGraphics
 
 public final class PinWindowManager {
     public static let shared = PinWindowManager()
+    public static let stateDidChangeNotification = Notification.Name("com.local.RightClickPro.pins.stateDidChange")
     private var controllers: [PinWindowController] = []
     public private(set) var areAllHidden: Bool = false
 
     private init() {}
 
     public var count: Int { controllers.count }
+    public var clickThroughCount: Int { controllers.filter { $0.isClickThrough }.count }
     public var hasClickThroughPins: Bool { controllers.contains { $0.isClickThrough } }
+
+    fileprivate func notifyStateChanged() {
+        NotificationCenter.default.post(name: Self.stateDidChangeNotification, object: nil)
+    }
 
     public func pin(cgImage: CGImage, near rect: CGRect? = nil) {
         let controller = PinWindowController(cgImage: cgImage, near: rect) { [weak self] closed in
             self?.controllers.removeAll { $0 === closed }
+            self?.notifyStateChanged()
         }
         controllers.append(controller)
         if !areAllHidden {
             controller.showWindow(nil)
             controller.window?.makeKeyAndOrderFront(nil)
         }
+        notifyStateChanged()
     }
 
     public func pinFromPasteboard() -> Bool {
@@ -58,6 +66,7 @@ public final class PinWindowManager {
             }
         }
         ToastHUD.show(areAllHidden ? "已临时隐藏全部贴图" : "已恢复显示全部贴图")
+        notifyStateChanged()
     }
 
     public func disableClickThroughOnAll() {
@@ -67,6 +76,7 @@ public final class PinWindowManager {
             restored += 1
         }
         ToastHUD.show(restored > 0 ? "已关闭 \(restored) 张贴图的鼠标穿透" : "当前没有开启穿透的贴图")
+        notifyStateChanged()
     }
 
     public func closeAll() {
@@ -76,6 +86,7 @@ public final class PinWindowManager {
         }
         controllers.removeAll()
         areAllHidden = false
+        notifyStateChanged()
     }
 }
 
@@ -164,8 +175,9 @@ public final class PinWindowController: NSWindowController {
     func setClickThrough(_ enabled: Bool) {
         isClickThrough = enabled
         window?.ignoresMouseEvents = enabled
+        PinWindowManager.shared.notifyStateChanged()
         if enabled {
-            ToastHUD.show("已开启鼠标穿透（可从菜单栏「贴图」恢复）", duration: 2.8)
+            ToastHUD.show("已开启鼠标穿透（可从菜单栏或设置页恢复）", duration: 2.8)
         } else {
             pinView.showHUD(text: "已关闭穿透")
         }

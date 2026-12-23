@@ -243,6 +243,7 @@ public final class ScreenshotOverlayController: @unchecked Sendable {
     public func endCaptureSession(sessionID: UInt64? = nil) {
         delayWorkItem?.cancel()
         delayWorkItem = nil
+        AnnotationRenderer.clearFilterCache()
         clearOverlayWindows()
         session.end(sessionID: sessionID)
     }
@@ -351,6 +352,7 @@ private enum DragMode {
     case resizing(handle: SelectionHandle, originalRect: CGRect)
     case annotating
     case movingAnnotation(startPoint: CGPoint, original: AnnotationItem)
+    case resizingAnnotation(handle: AnnotationHandle, original: AnnotationItem)
 }
 
 private final class OverlayCanvasView: NSView {
@@ -395,6 +397,12 @@ private final class OverlayCanvasView: NSView {
     private var inlineTextField: NSTextField?
     private var inlineTextOriginTopLeft: CGPoint = .zero
     private var editingTextItemID: UUID?
+    private var cachedCropKey: CGRect?
+    private var cachedCropImage: CGImage?
+    private var activeDimensionPillRect: CGRect = .zero
+    private var dimensionEditorView: NSView?
+    private var dimensionWidthField: NSTextField?
+    private var dimensionHeightField: NSTextField?
 
     private let handleSize: CGFloat = 8.0
 
@@ -559,6 +567,9 @@ private final class OverlayCanvasView: NSView {
             pillX = bounds.maxX - pillSize.width - 4
         }
         let pillRect = CGRect(origin: CGPoint(x: pillX, y: pillY), size: pillSize)
+        if showHint {
+            activeDimensionPillRect = pillRect
+        }
         let path = CGPath(roundedRect: pillRect, cornerWidth: 5, cornerHeight: 5, transform: nil)
         ctx.saveGState()
         ctx.addPath(path)
@@ -688,10 +699,16 @@ private final class OverlayCanvasView: NSView {
     override func mouseDown(with event: NSEvent) {
         scrollHint = nil
         commitInlineTextIfNeeded()
+        dismissDimensionEditor()
         let pt = convert(event.locationInWindow, from: nil)
         mouseLocation = pt
 
         if let sel = selectionRect?.standardized {
+            if activeDimensionPillRect.contains(pt) && !activeDimensionPillRect.isEmpty {
+                showDimensionEditor(for: sel)
+                return
+            }
+
             // Double-click inside selection in select mode completes capture immediately (⌥A -> drag -> double click -> ⌘V)
             if event.clickCount == 2 && sel.contains(pt) && activeTool == .select {
                 let topLeft = toSelectionTopLeft(pt, in: sel)
@@ -713,6 +730,14 @@ private final class OverlayCanvasView: NSView {
             if sel.contains(pt) {
                 if activeTool == .select {
                     let topLeft = toSelectionTopLeft(pt, in: sel)
+                    if let sid = selectedAnnotationID,
+                       let selectedItem = document.items.first(where: { $0.id == sid }),
+                       let handle = selectedItem.hitTestHandle(at: topLeft, tolerance: 10) {
+                        document.beginSnapshot()
+                        dragMode = .resizingAnnotation(handle: handle, original: selectedItem)
+                        needsDisplay = true
+                        return
+                    }
                     if let hit = document.topHitItem(at: topLeft, tolerance: 10) {
                         selectedAnnotationID = hit.id
                         document.beginSnapshot()
@@ -736,6 +761,7 @@ private final class OverlayCanvasView: NSView {
             activeTool = .select
             toolbar.selectTool(.select)
             toolbar.isHidden = true
+            activeDimensionPillRect = .zero
             selectionRect = CGRect(origin: pt, size: .zero)
             dragMode = .selecting(anchor: pt)
             needsDisplay = true
@@ -783,6 +809,13 @@ private final class OverlayCanvasView: NSView {
             guard let sel = selectionRect?.standardized else { break }
             let cur = toSelectionTopLeft(pt, in: sel)
             orig.translate(dx: cur.x - startPt.x, dy: cur.y - startPt.y)
+            document.updateInPlace(orig)
+            needsDisplay = true
+
+        case .resizingAnnotation(let handle, var orig):
+            guard let sel = selectionRect?.standardized else { break }
+            let cur = toSelectionTopLeft(pt, in: sel)
+            orig.resize(handle: handle, to: cur, shiftHeld: event.modifierFlags.contains(.shift))
             document.updateInPlace(orig)
             needsDisplay = true
 
@@ -844,7 +877,7 @@ private final class OverlayCanvasView: NSView {
             }
             needsDisplay = true
 
-        case .movingAnnotation:
+        case .movingAnnotation, .resizingAnnotation:
             updateToolbarUndoRedo()
 
         case .annotating:
@@ -889,6 +922,11 @@ private final class OverlayCanvasView: NSView {
         }
 
         if event.keyCode == 53 { // Esc
+            if dimensionEditorView != nil {
+                dismissDimensionEditor()
+                window?.makeFirstResponder(self)
+                return
+            }
             if inlineTextField != nil {
                 inlineTextField?.removeFromSuperview()
                 inlineTextField = nil
@@ -1232,6 +1270,91 @@ private final class OverlayCanvasView: NSView {
         toolbar.setFrameOrigin(NSPoint(x: x, y: y))
     }
 
+    private func showDimensionEditor(for sel: CGRect) {
+        dismissDimensionEditor()
+        let pxW = Int((sel.width * display.scale).rounded())
+        let pxH = Int((sel.height * display.scale).rounded())
+
+        let width: CGFloat = 176
+        let height: CGFloat = 30
+        var origin = CGPoint(x: activeDimensionPillRect.minX, y: activeDimensionPillRect.minY)
+        origin.x = max(8, min(bounds.width - width - 8, origin.x))
+        origin.y = max(8, min(bounds.height - height - 8, origin.y))
+
+        let box = NSView(frame: CGRect(origin: origin, size: CGSize(width: width, height: height)))
+        box.wantsLayer = true
+        box.layer?.backgroundColor = NSColor(white: 0.12, alpha: 0.96).cgColor
+        box.layer?.cornerRadius = 6
+        box.layer?.borderWidth = 1
+        box.layer?.borderColor = NSColor.systemCyan.withAlphaComponent(0.75).cgColor
+
+        let wField = NSTextField(frame: NSRect(x: 8, y: 4, width: 62, height: 22))
+        wField.stringValue = "\(pxW)"
+        wField.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        wField.alignment = .center
+        wField.target = self
+        wField.action = #selector(submitDimensionEditor)
+
+        let timesLabel = NSTextField(labelWithString: "×")
+        timesLabel.frame = NSRect(x: 72, y: 6, width: 14, height: 18)
+        timesLabel.alignment = .center
+        timesLabel.textColor = .white.withAlphaComponent(0.85)
+
+        let hField = NSTextField(frame: NSRect(x: 88, y: 4, width: 62, height: 22))
+        hField.stringValue = "\(pxH)"
+        hField.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        hField.alignment = .center
+        hField.target = self
+        hField.action = #selector(submitDimensionEditor)
+
+        let okBtn = ClosureButton { [weak self] in self?.submitDimensionEditor() }
+        okBtn.title = "✓"
+        okBtn.isBordered = false
+        okBtn.contentTintColor = .systemCyan
+        okBtn.frame = NSRect(x: 152, y: 4, width: 20, height: 22)
+
+        box.addSubview(wField)
+        box.addSubview(timesLabel)
+        box.addSubview(hField)
+        box.addSubview(okBtn)
+        addSubview(box)
+        dimensionEditorView = box
+        dimensionWidthField = wField
+        dimensionHeightField = hField
+        window?.makeFirstResponder(wField)
+        wField.selectText(nil)
+    }
+
+    @objc private func submitDimensionEditor() {
+        guard let sel = selectionRect?.standardized,
+              let wText = dimensionWidthField?.stringValue.trimmingCharacters(in: .whitespaces),
+              let hText = dimensionHeightField?.stringValue.trimmingCharacters(in: .whitespaces),
+              let pxW = Int(wText), let pxH = Int(hText), pxW >= 8, pxH >= 8
+        else {
+            dismissDimensionEditor()
+            window?.makeFirstResponder(self)
+            return
+        }
+        selectionRect = CoordinateMath.resizedSelectionRect(
+            sel,
+            targetPixelWidth: pxW,
+            targetPixelHeight: pxH,
+            screenSize: bounds.size,
+            scale: display.scale
+        )
+        dismissDimensionEditor()
+        positionToolbar()
+        window?.makeFirstResponder(self)
+        needsDisplay = true
+    }
+
+    private func dismissDimensionEditor() {
+        dimensionEditorView?.removeFromSuperview()
+        dimensionEditorView = nil
+        dimensionWidthField = nil
+        dimensionHeightField = nil
+    }
+
     private func cropBaseImage(for sel: CGRect) -> CGImage? {
         let crop = CoordinateMath.appKitLocalToPixelCrop(
             sel,
@@ -1239,7 +1362,13 @@ private final class OverlayCanvasView: NSView {
             scale: display.scale
         )
         guard crop.width >= 1, crop.height >= 1 else { return nil }
-        return display.image.cropping(to: crop)
+        if cachedCropKey == crop, let cached = cachedCropImage {
+            return cached
+        }
+        guard let img = display.image.cropping(to: crop) else { return nil }
+        cachedCropKey = crop
+        cachedCropImage = img
+        return img
     }
 
     private func renderSelectedResultStrict() -> (image: CGImage, globalRect: CGRect)? {

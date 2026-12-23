@@ -147,6 +147,15 @@ public enum AnnotationGeometry {
 
 // MARK: - Annotation Item (logical top-left OR original pixel coordinates)
 
+public enum AnnotationHandle: Equatable, Sendable {
+    case topLeft
+    case topRight
+    case bottomRight
+    case bottomLeft
+    case lineStart
+    case lineEnd
+}
+
 public struct AnnotationItem: Identifiable, Equatable, Sendable {
     public var id: UUID
     public var tool: AnnotationTool
@@ -232,6 +241,61 @@ public struct AnnotationItem: Identifiable, Equatable, Sendable {
         endPoint = CGPoint(x: endPoint.x + dx, y: endPoint.y + dy)
         if !points.isEmpty {
             points = points.map { CGPoint(x: $0.x + dx, y: $0.y + dy) }
+        }
+    }
+
+    public func selectionHandles() -> [(AnnotationHandle, CGPoint)] {
+        switch tool {
+        case .line, .arrow:
+            return [(.lineStart, startPoint), (.lineEnd, endPoint)]
+        case .rectangle, .dashedRectangle, .ellipse, .mosaic, .blur, .solidRedact:
+            let rect = boundingRect.insetBy(dx: -4, dy: -4)
+            return [
+                (.topLeft, CGPoint(x: rect.minX, y: rect.minY)),
+                (.topRight, CGPoint(x: rect.maxX, y: rect.minY)),
+                (.bottomRight, CGPoint(x: rect.maxX, y: rect.maxY)),
+                (.bottomLeft, CGPoint(x: rect.minX, y: rect.maxY)),
+            ]
+        case .select, .freehand, .highlighter, .text, .stepNumber:
+            return []
+        }
+    }
+
+    public func hitTestHandle(at point: CGPoint, tolerance: CGFloat = 10) -> AnnotationHandle? {
+        for (handle, pos) in selectionHandles() {
+            if hypot(point.x - pos.x, point.y - pos.y) <= tolerance {
+                return handle
+            }
+        }
+        return nil
+    }
+
+    public mutating func resize(handle: AnnotationHandle, to point: CGPoint, shiftHeld: Bool = false) {
+        switch handle {
+        case .lineStart:
+            startPoint = AnnotationGeometry.constrainEndPoint(start: endPoint, end: point, tool: tool, shiftHeld: shiftHeld)
+        case .lineEnd:
+            endPoint = AnnotationGeometry.constrainEndPoint(start: startPoint, end: point, tool: tool, shiftHeld: shiftHeld)
+        case .topLeft, .topRight, .bottomRight, .bottomLeft:
+            let r = boundingRect
+            let anchor: CGPoint
+            switch handle {
+            case .topLeft: anchor = CGPoint(x: r.maxX, y: r.maxY)
+            case .topRight: anchor = CGPoint(x: r.minX, y: r.maxY)
+            case .bottomRight: anchor = CGPoint(x: r.minX, y: r.minY)
+            case .bottomLeft: anchor = CGPoint(x: r.maxX, y: r.minY)
+            default: return
+            }
+            var constrained = AnnotationGeometry.constrainEndPoint(start: anchor, end: point, tool: tool, shiftHeld: shiftHeld)
+            let minSpan: CGFloat = 4
+            if abs(constrained.x - anchor.x) < minSpan {
+                constrained.x = anchor.x + (constrained.x >= anchor.x ? minSpan : -minSpan)
+            }
+            if abs(constrained.y - anchor.y) < minSpan {
+                constrained.y = anchor.y + (constrained.y >= anchor.y ? minSpan : -minSpan)
+            }
+            startPoint = CGPoint(x: min(anchor.x, constrained.x), y: min(anchor.y, constrained.y))
+            endPoint = CGPoint(x: max(anchor.x, constrained.x), y: max(anchor.y, constrained.y))
         }
     }
 }
@@ -321,6 +385,15 @@ public final class AnnotationDocument {
 public enum AnnotationRenderer {
     private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private static let sRGBColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    private static let filterCache: NSCache<NSString, CGImage> = {
+        let cache = NSCache<NSString, CGImage>()
+        cache.countLimit = 48
+        return cache
+    }()
+
+    public static func clearFilterCache() {
+        filterCache.removeAllObjects()
+    }
 
     /// Converts ANY CGImage (indexed palette PNG, grayscale, CMYK, Display P3, etc.) into a
     /// guaranteed 32-bit sRGB RGBA premultipliedLast CGImage so rendering and CoreImage filters never fail.
@@ -526,21 +599,17 @@ public enum AnnotationRenderer {
     }
 
     private static func drawSelectionOutline(for item: AnnotationItem, in ctx: CGContext) {
-        let rect = item.boundingRect.insetBy(dx: -4, dy: -4)
         ctx.saveGState()
-        ctx.setStrokeColor(NSColor.systemCyan.cgColor)
-        ctx.setLineWidth(1.5)
-        ctx.setLineDash(phase: 0, lengths: [4, 3])
-        ctx.stroke(rect)
-        ctx.setLineDash(phase: 0, lengths: [])
+        if item.tool != .line && item.tool != .arrow {
+            let rect = item.boundingRect.insetBy(dx: -4, dy: -4)
+            ctx.setStrokeColor(NSColor.systemCyan.cgColor)
+            ctx.setLineWidth(1.5)
+            ctx.setLineDash(phase: 0, lengths: [4, 3])
+            ctx.stroke(rect)
+            ctx.setLineDash(phase: 0, lengths: [])
+        }
 
-        let handles = [
-            CGPoint(x: rect.minX, y: rect.minY),
-            CGPoint(x: rect.maxX, y: rect.minY),
-            CGPoint(x: rect.maxX, y: rect.maxY),
-            CGPoint(x: rect.minX, y: rect.maxY),
-        ]
-        for h in handles {
+        for (_, h) in item.selectionHandles() {
             let hr = CGRect(x: h.x - 4, y: h.y - 4, width: 8, height: 8)
             ctx.setFillColor(NSColor.white.cgColor)
             ctx.fillEllipse(in: hr)
@@ -618,46 +687,62 @@ public enum AnnotationRenderer {
             height: clipped.height * scaleY
         ).integral.intersection(CGRect(x: 0, y: 0, width: baseImage.width, height: baseImage.height))
 
-        guard pixelCrop.width >= 1, pixelCrop.height >= 1,
-              let cropped = baseImage.cropping(to: pixelCrop)
-        else {
+        guard pixelCrop.width >= 1, pixelCrop.height >= 1 else {
             if strict { throw AnnotationRenderError.filterFailed(filterName) }
             return
         }
 
-        let ciImage = CIImage(cgImage: cropped)
-        let filteredImage: CIImage
-        if filterName == "CIGaussianBlur" {
-            guard let filter = CIFilter(name: "CIGaussianBlur") else {
-                if strict { throw AnnotationRenderError.filterFailed(filterName) }
-                return
-            }
-            let radius = max(6.0, strength * 3.5 * max(scaleX, 1.0))
-            filter.setValue(ciImage.clampedToExtent(), forKey: kCIInputImageKey)
-            filter.setValue(radius, forKey: kCIInputRadiusKey)
-            guard let out = filter.outputImage?.cropped(to: ciImage.extent) else {
-                if strict { throw AnnotationRenderError.filterFailed(filterName) }
-                return
-            }
-            filteredImage = out
+        let cacheKey: NSString? = strict ? nil : (
+            "\(ObjectIdentifier(baseImage))|\(filterName)|\(Int(pixelCrop.minX)),\(Int(pixelCrop.minY)),\(Int(pixelCrop.width)),\(Int(pixelCrop.height))|\(Int((strength * 10).rounded()))|\(Int((scaleX * 100).rounded()))" as NSString
+        )
+
+        let outCG: CGImage
+        if let key = cacheKey, let cached = filterCache.object(forKey: key) {
+            outCG = cached
         } else {
-            guard let filter = CIFilter(name: "CIPixellate") else {
+            guard let cropped = baseImage.cropping(to: pixelCrop) else {
                 if strict { throw AnnotationRenderError.filterFailed(filterName) }
                 return
             }
-            let pixelScale = max(10.0, strength * 4.5 * max(scaleX, 1.0))
-            filter.setValue(ciImage, forKey: kCIInputImageKey)
-            filter.setValue(pixelScale, forKey: kCIInputScaleKey)
-            guard let out = filter.outputImage?.cropped(to: ciImage.extent) else {
-                if strict { throw AnnotationRenderError.filterFailed(filterName) }
-                return
-            }
-            filteredImage = out
-        }
 
-        guard let outCG = ciContext.createCGImage(filteredImage, from: ciImage.extent) else {
-            if strict { throw AnnotationRenderError.filterFailed(filterName) }
-            return
+            let ciImage = CIImage(cgImage: cropped)
+            let filteredImage: CIImage
+            if filterName == "CIGaussianBlur" {
+                guard let filter = CIFilter(name: "CIGaussianBlur") else {
+                    if strict { throw AnnotationRenderError.filterFailed(filterName) }
+                    return
+                }
+                let radius = max(6.0, strength * 3.5 * max(scaleX, 1.0))
+                filter.setValue(ciImage.clampedToExtent(), forKey: kCIInputImageKey)
+                filter.setValue(radius, forKey: kCIInputRadiusKey)
+                guard let out = filter.outputImage?.cropped(to: ciImage.extent) else {
+                    if strict { throw AnnotationRenderError.filterFailed(filterName) }
+                    return
+                }
+                filteredImage = out
+            } else {
+                guard let filter = CIFilter(name: "CIPixellate") else {
+                    if strict { throw AnnotationRenderError.filterFailed(filterName) }
+                    return
+                }
+                let pixelScale = max(10.0, strength * 4.5 * max(scaleX, 1.0))
+                filter.setValue(ciImage, forKey: kCIInputImageKey)
+                filter.setValue(pixelScale, forKey: kCIInputScaleKey)
+                guard let out = filter.outputImage?.cropped(to: ciImage.extent) else {
+                    if strict { throw AnnotationRenderError.filterFailed(filterName) }
+                    return
+                }
+                filteredImage = out
+            }
+
+            guard let rendered = ciContext.createCGImage(filteredImage, from: ciImage.extent) else {
+                if strict { throw AnnotationRenderError.filterFailed(filterName) }
+                return
+            }
+            if let key = cacheKey {
+                filterCache.setObject(rendered, forKey: key)
+            }
+            outCG = rendered
         }
 
         // Unflip locally so CGContext.draw renders upright in our flipped coordinate space
