@@ -6,6 +6,9 @@ export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Develope
 SDK="$(xcrun --show-sdk-path)"
 TARGET="arm64-apple-macosx14.0"
 
+echo "==> 安装与回退测试（仅临时目录）"
+python3 -B "$ROOT/Tests/InstallerTests.py"
+
 mkdir -p "$ROOT/build"
 
 SOURCES=(

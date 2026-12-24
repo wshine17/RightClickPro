@@ -81,11 +81,23 @@ bash Scripts/test.sh
 # 在有图形会话的 Mac 上额外运行模拟窗口交互测试，不截取桌面
 RCP_TEST_OVERLAY=1 bash Scripts/test.sh
 
-# 安装到 /Applications（可选，需用户手动执行）
+# 安装或升级到 /Applications，请用当前登录用户执行
 bash Scripts/install.sh
+
+# 只检查当前安装和实际运行路径
+bash Scripts/install.sh --verify-only
 ```
 
-**回退旧版本**：
+### 安装与升级
+
+日常升级运行 `bash Scripts/install.sh`。脚本优先使用项目根目录已构建的 `RightClickPro.app`，缺少时自动编译。如果改过源码且根目录仍有旧包，请先运行 `bash Scripts/build.sh`。安装成功后，项目根目录的构建包会移除，主程序和访达扩展统一使用 `/Applications/RightClickPro.app`。
+
+升级前会检查签名和版本，旧安装包会压缩到 `Backups/`。安装脚本检查访达缓存及两个进程实际打开的可执行文件。仅当访达缓存指向其他路径时，脚本才会请求访达正常重启。若正在录屏，请先保存并结束录制。
+
+如果替换后校验失败，脚本会尝试恢复旧版并返回错误。若恢复也被中断，请保留提示中的暂存目录与备份。首次安装请在「系统设置」中允许屏幕录制并启用 RightClickPro 访达扩展。可随时运行 `bash Scripts/install.sh --verify-only` 复查，此命令不会启动应用或更改注册。
+
+### 回退旧版本
+
 - 上一次构建自动备份在 `build/prev_app.app`；
 - 升级前基线完整备份位于 `Backups/RightClickPro-v1.0-backup.app`；
 - 源码基线已保存至本地 Git 提交 `baseline: v1.0 before v1.1 optimization`。

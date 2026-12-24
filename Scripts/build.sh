@@ -16,6 +16,12 @@ TEMPLATES_DIR="$ROOT/Resources/Templates"
 ICONSET_DIR="$BUILD_DIR/AppIcon.iconset"
 ICNS_PATH="$ROOT/Resources/AppIcon.icns"
 
+# An install build must not overwrite the project's tracked resources.
+if [[ "${1:-}" == "--for-install" ]]; then
+  TEMPLATES_DIR="$STAGING_DIR/Templates"
+  ICNS_PATH="$STAGING_DIR/AppIcon.icns"
+fi
+
 # Ensure failure never deletes or corrupts the existing RightClickPro.app
 cleanup_on_fail() {
   local code=$?
