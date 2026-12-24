@@ -166,7 +166,7 @@ if [ "$SIGN_IDENTITY" = "-" ]; then
     --entitlements "$ROOT/Resources/App.entitlements" \
     "$STAGE_APP"
 else
-  echo "==> 使用代码签名证书「$SIGN_IDENTITY」签名（先 .appex，再 .app）"
+  echo "==> 使用代码签名证书「${SIGN_IDENTITY}」签名（先 .appex，再 .app）"
   codesign --force --sign "$SIGN_IDENTITY" --timestamp=none \
     --entitlements "$ROOT/Resources/Extension.entitlements" \
     "$STAGE_APPEX"

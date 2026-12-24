@@ -7,7 +7,7 @@ DEST_APP="/Applications/RightClickPro.app"
 APPEX="$DEST_APP/Contents/PlugIns/RightClickProFinderSync.appex"
 
 if [ ! -d "$SRC_APP" ]; then
-  echo "未找到 $SRC_APP，正在先执行编译..."
+  echo "未找到 ${SRC_APP}，正在先执行编译..."
   bash "$ROOT/Scripts/build.sh"
 fi
 

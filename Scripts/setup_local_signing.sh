@@ -7,13 +7,13 @@ DEFAULT_NAME="RightClickPro Local Dev"
 
 if security find-identity -v -p codesigning 2>/dev/null | grep -Fq "\"$DEFAULT_NAME\""; then
   printf '%s\n' "$DEFAULT_NAME" > "$IDENTITY_FILE"
-  echo "✅ 已检测到本地代码签名证书「$DEFAULT_NAME」，并写入：$IDENTITY_FILE"
+  echo "✅ 已检测到本地代码签名证书「${DEFAULT_NAME}」，并写入：$IDENTITY_FILE"
   echo "   后续运行 bash Scripts/build.sh 将自动使用该证书签名，重编译不再丢失屏幕录制权限。"
   exit 0
 fi
 
 cat <<EOF
-未检测到本地代码签名证书「$DEFAULT_NAME」。
+未检测到本地代码签名证书「${DEFAULT_NAME}」。
 
 按以下步骤在「钥匙串访问」创建一次即可（完全本地、免费）：
 1. 打开「钥匙串访问 (Keychain Access)」。
