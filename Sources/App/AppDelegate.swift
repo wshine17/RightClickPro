@@ -5,6 +5,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastRegisteredHotkeys: [HotkeyIdentifier: HotkeyCombo] = [:]
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
+        DispatchQueue.global(qos: .utility).async {
+            QuickAccessDrag.cleanLegacyFiles(in: FileManager.default.temporaryDirectory)
+        }
         // Ensure local IPC token exists for FinderSync authorization.
         _ = AppConfigStore.ensureIPCToken()
 

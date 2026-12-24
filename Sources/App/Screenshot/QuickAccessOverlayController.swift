@@ -18,6 +18,30 @@ public struct QuickAccessEntry: Identifiable {
     }
 }
 
+enum QuickAccessDrag {
+    static func writer(for entry: QuickAccessEntry) -> NSPasteboardWriting {
+        if let url = entry.savedURL, FileManager.default.fileExists(atPath: url.path) {
+            return url as NSURL
+        }
+        return NSImage(cgImage: entry.image, size: NSSize(width: entry.image.width, height: entry.image.height))
+    }
+
+    // v1.4.1 could exit before the 60-second delayed cleanup ran. Never follow links or recurse.
+    static func cleanLegacyFiles(in directory: URL) {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else { return }
+        let cutoff = Date(timeIntervalSinceNow: -60)
+        for file in files where file.lastPathComponent.hasPrefix("RightClickPro_drag_") {
+            guard file.lastPathComponent.range(of: #"^RightClickPro_drag_[A-F0-9]{8}\.png\z"#, options: .regularExpression) != nil,
+                  let attrs = try? fm.attributesOfItem(atPath: file.path),
+                  attrs[.type] as? FileAttributeType == .typeRegular,
+                  (attrs[.ownerAccountID] as? NSNumber)?.uint32Value == getuid(),
+                  let modified = attrs[.modificationDate] as? Date, modified < cutoff else { continue }
+            _ = unlink(file.path)
+        }
+    }
+}
+
 public struct QuickAccessStackModel {
     /// Ordered newest-first (index 0 is most recent screenshot).
     public private(set) var entries: [QuickAccessEntry] = []
@@ -234,7 +258,6 @@ private final class QuickAccessPanel: NSPanel {
 private final class QuickAccessCardView: NSView, NSDraggingSource {
     private let entry: QuickAccessEntry
     private var dragStartPoint: NSPoint?
-    private var tempDragURL: URL?
 
     init(
         entry: QuickAccessEntry,
@@ -324,22 +347,7 @@ private final class QuickAccessCardView: NSView, NSDraggingSource {
         guard hypot(cur.x - start.x, cur.y - start.y) >= 4 else { return }
         dragStartPoint = nil
 
-        let dragURL: URL
-        if let saved = entry.savedURL, FileManager.default.fileExists(atPath: saved.path) {
-            dragURL = saved
-        } else {
-            let tmp = FileManager.default.temporaryDirectory
-                .appendingPathComponent("RightClickPro_drag_\(entry.id.uuidString.prefix(8)).png")
-            do {
-                try ScreenCaptureEngine.writeImage(entry.image, to: tmp, format: .png)
-                dragURL = tmp
-                tempDragURL = tmp
-            } catch {
-                return
-            }
-        }
-
-        let item = NSDraggingItem(pasteboardWriter: dragURL as NSURL)
+        let item = NSDraggingItem(pasteboardWriter: QuickAccessDrag.writer(for: entry))
         let img = NSImage(cgImage: entry.image, size: NSSize(width: entry.image.width, height: entry.image.height))
         item.setDraggingFrame(bounds.insetBy(dx: 10, dy: 24), contents: img)
         beginDraggingSession(with: [item], event: event, source: self)
@@ -347,15 +355,5 @@ private final class QuickAccessCardView: NSView, NSDraggingSource {
 
     func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
         .copy
-    }
-
-    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
-        // Delay cleanup slightly so receiving apps (Mail/WeChat/Browser) finish reading the dragged file.
-        if let tmp = tempDragURL {
-            tempDragURL = nil
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 60) {
-                try? FileManager.default.removeItem(at: tmp)
-            }
-        }
     }
 }

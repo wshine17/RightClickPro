@@ -750,7 +750,8 @@ func runAllTests() async throws {
         assertTrue(!finderSyncSrc.contains(".separator()"), "FinderSyncPrincipal contains zero .separator() calls")
     }
 
-    print("\n🎉 All RightClickPro v1.4.1 core & regression tests PASSED!")
+    try checkStability(in: tmpDir, image: sampleImg)
+    print("\n🎉 All RightClickPro v1.4.2 core & regression tests PASSED!")
 }
 
 @main
@@ -758,7 +759,7 @@ struct CoreTestsRunner {
     static func main() async {
         do {
             if ProcessInfo.processInfo.environment["RCP_TEST_OVERLAY"] == "1" {
-                checkOverlayWindow()
+                await checkOverlayWindow()
             }
             try await runAllTests()
         } catch {

@@ -34,9 +34,9 @@ public enum PIIDetector {
     private static let patterns: [(PIICategory, NSRegularExpression)] = {
         let specs: [(PIICategory, String)] = [
             (.apiKey, #"(?:sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,})"#),
-            (.email, #"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"#),
+            (.email, #"[A-Za-z0-9_%+-]+(?:\h*[.．]\h*[A-Za-z0-9_%+-]+)*\h*[@＠]\h*[A-Za-z0-9-]+(?:\h*[.．]\h*[A-Za-z0-9-]+)*\h*[.．]\h*[A-Za-z]{2,}"#),
             (.idCard, #"(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)"#),
-            (.phone, #"(?<!\d)1[3-9]\d[\s-]?\d{4}[\s-]?\d{4}(?!\d)"#),
+            (.phone, #"(?<!\d)(?:[+＋]?86[\h-]*)?1[3-9]\d[\h-]?\d{4}[\h-]?\d{4}(?!\d)"#),
             (.bankCard, #"(?<!\d)(?:\d[\s-]?){16,19}(?!\d)"#),
             (.ipv4, #"(?<!\d)(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?!\d)"#),
         ]

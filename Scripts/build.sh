@@ -20,7 +20,7 @@ ICNS_PATH="$ROOT/Resources/AppIcon.icns"
 cleanup_on_fail() {
   local code=$?
   if [ $code -ne 0 ]; then
-    echo "❌ 构建失败（退出码 $code），已保留现有应用：$FINAL_APP" >&2
+    echo "❌ 构建失败（退出码 ${code}），已保留现有应用：$FINAL_APP" >&2
     rm -rf "$STAGING_DIR"
   fi
 }

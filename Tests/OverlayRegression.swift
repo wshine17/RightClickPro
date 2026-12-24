@@ -2,7 +2,7 @@ import AppKit
 
 // Runs in a macOS GUI session. No desktop pixels, global events or system clipboard.
 @MainActor
-func checkOverlayWindow() {
+func checkOverlayWindow() async {
     _ = NSApplication.shared
     let bounds = CGRect(x: 0, y: 0, width: 1000, height: 640)
     let front = CGRect(x: 110, y: 90, width: 230, height: 210)
@@ -58,6 +58,42 @@ func checkOverlayWindow() {
     canvas.mouseDown(with:event(.leftMouseDown,140,120))
     canvas.mouseUp(with:event(.leftMouseUp,140,120))
     assertEqual(chosen, back, "Tab cycles overlapped windows before click")
+    // Click before the async preview task starts. The desktop is white at the sample point.
+    let duplicate = [11,22].map { CapturedWindowInfo(windowID: CGWindowID($0), appName: "Mock", title: "", appKitRect: front) }
+    var requested = [CGWindowID]()
+    let black = CGContext(data: nil, width: 230, height: 210, bitsPerComponent: 8, bytesPerRow: 0,
+        space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+    black.setFillColor(NSColor.black.cgColor)
+    black.fill(CGRect(origin: .zero, size: front.size))
+    let overlap = OverlayWindow(sessionID: 12, display: display, windowRects: [front,front], windowInfos: duplicate,
+        capturePreview: { id in requested.append(id); return black.makeImage()! },
+        lastSelectionGlobalRect: nil, saveDirectory: nil, mode: .interactive, onRegionSelected: { _,_ in }, onFinish: { _ in })
+    defer { overlap.close() }
+    let layerView = overlap.contentView!.subviews.first!
+    layerView.mouseMoved(with: event(.mouseMoved,140,120))
+    layerView.keyDown(with: NSEvent.keyEvent(with:.keyDown, location:.zero, modifierFlags:[],timestamp:1,
+        windowNumber:overlap.windowNumber,context:nil,characters:"\t",charactersIgnoringModifiers:"\t",isARepeat:false,keyCode:48)!)
+    layerView.mouseDown(with: event(.leftMouseDown,140,120))
+    layerView.mouseUp(with: event(.leftMouseUp,140,120))
+    func toolbarVisible() -> Bool {
+        layerView.subviews.contains { $0 is ScreenshotToolbarView && !$0.isHidden }
+    }
+    assertTrue(!toolbarVisible(), "No export controls before the selected window loads")
+    for _ in 0..<100 {
+        if toolbarVisible() { break }
+        try? await Task.sleep(nanoseconds: 5_000_000)
+    }
+    assertEqual(requested, [22], "Immediate click joins one preview request for the back window")
+    assertTrue(toolbarVisible(), "Preview completion enables selected window controls")
+    mask.setFillColor(NSColor.white.cgColor)
+    mask.fill(bounds)
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(cgContext: mask, flipped: false)
+    layerView.draw(bounds)
+    NSGraphicsContext.restoreGraphicsState()
+    let selected = ScreenCaptureEngine.samplePixelColor(in: mask.makeImage()!,pixelX:220,pixelY:440)
+    assertEqual(selected?.r, 0, "Immediate click displays independent pixels after load")
+
     // A completed region callback closes its window. Start a fresh session.
     let win3 = OverlayWindow(sessionID: 3, display: display, windowRects: [front,back],
         lastSelectionGlobalRect: nil, saveDirectory: nil, mode: .regionCallback,

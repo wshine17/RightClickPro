@@ -342,13 +342,12 @@ public enum ScreenCaptureEngine {
 
     public static func localWindowInfos(_ infos: [CapturedWindowInfo], screen: CGRect) -> [CapturedWindowInfo] {
         var local: [CapturedWindowInfo] = []
-        var seenRects: [CGRect] = []
+        var seen = Set<CGWindowID>()
         for info in infos {
             let clipped = info.appKitRect.intersection(screen)
             guard !clipped.isNull, clipped.width >= 20, clipped.height >= 20 else { continue }
             let itemRect = clipped.offsetBy(dx: -screen.minX, dy: -screen.minY)
-            if !seenRects.contains(itemRect) {
-                seenRects.append(itemRect)
+            if seen.insert(info.windowID).inserted {
                 local.append(CapturedWindowInfo(
                     windowID: info.windowID,
                     appName: info.appName,
@@ -364,6 +363,16 @@ public enum ScreenCaptureEngine {
         let hits = rects.lazy.filter { $0.contains(point) }
         guard let current else { return hits.first }
         return hits.drop(while: { $0 != current }).dropFirst().first ?? hits.first
+    }
+
+    public static func nextWindowCycle(at point: CGPoint, in infos: [CapturedWindowInfo],
+                                       currentID: CGWindowID?, reverse: Bool = false) -> CapturedWindowInfo? {
+        let hits = infos.filter { $0.appKitRect.contains(point) }
+        let pool = hits.count > 1 ? hits : infos
+        guard let i = pool.firstIndex(where: { $0.windowID == currentID }) else {
+            return reverse ? pool.last : pool.first
+        }
+        return pool[(i + (reverse ? pool.count - 1 : 1)) % pool.count]
     }
 
     /// Cycles overlapping windows under `point`; if only 0-1 window lies under `point`, cycles across ALL windows on screen.

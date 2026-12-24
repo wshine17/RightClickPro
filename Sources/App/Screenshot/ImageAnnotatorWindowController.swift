@@ -209,7 +209,10 @@ public final class ImageAnnotatorWindowController: NSWindowController {
         zoomLabel.stringValue = "\(Int((canvas.zoomScale * 100).rounded()))%"
     }
 
+    private var scanning = false
+
     private func renderOutputStrict() -> CGImage? {
+        guard !scanning else { ToastHUD.show("请等待扫描完成后再导出"); return nil }
         do {
             return try canvas.renderOutputStrict()
         } catch {
@@ -255,24 +258,19 @@ extension ImageAnnotatorWindowController: ScreenshotToolbarDelegate {
     }
 
     public func toolbarDidTriggerAutoRedact(_ toolbar: ScreenshotToolbarView) {
-        let img = baseImage
-        let size = CGSize(width: baseImage.width, height: baseImage.height)
+        guard !scanning else { return }
+        scanning = true
         ToastHUD.show("正在离线扫描敏感信息…", duration: 1.4)
-        Task {
+        Task { @MainActor in
+            defer { self.scanning = false }
             do {
-                let hits = try await AutoRedactionService.detectRedactionRects(in: img, logicalSize: size)
-                await MainActor.run {
-                    if hits.isEmpty {
-                        ToastHUD.show("未检测到手机号、邮箱、证件号或密钥", duration: 2.2)
-                        return
-                    }
-                    self.canvas.applyAutoRedactions(hits.map(\.1))
-                    ToastHUD.show("已自动打码 \(hits.count) 处敏感信息（可单独调整或 ⌘Z 撤销）", duration: 2.5)
-                }
+                let size = CGSize(width: self.baseImage.width, height: self.baseImage.height)
+                let hits = try await AutoRedactionService.detectRedactionRects(in: self.baseImage, logicalSize: size)
+                guard self.window?.isVisible == true else { return }
+                self.canvas.applyAutoRedactions(hits.map(\.1))
+                ToastHUD.show("已遮挡 \(hits.count) 处，分享前请人工复核", duration: 2.5)
             } catch {
-                await MainActor.run {
-                    ToastHUD.show("扫描失败：\(error.localizedDescription)", duration: 2.5)
-                }
+                ToastHUD.show("扫描失败，请手动遮挡敏感信息", duration: 2.5)
             }
         }
     }
@@ -644,18 +642,7 @@ private final class StandaloneAnnotationCanvas: NSView {
 
     func applyAutoRedactions(_ rects: [CGRect]) {
         guard !rects.isEmpty else { return }
-        document.beginSnapshot()
-        let strokeScale = max(1.0, CGFloat(baseImage.width) / 720.0)
-        for rect in rects {
-            let item = AnnotationItem(
-                tool: .mosaic,
-                startPoint: rect.origin,
-                endPoint: CGPoint(x: rect.maxX, y: rect.maxY),
-                colorHex: activeColorHex,
-                lineWidth: max(4.0, activeLineWidth) * strokeScale
-            )
-            document.push(item)
-        }
+        document.applyAutoRedactions(rects)
         onUndoRedoChange?(document.canUndo, document.canRedo)
         needsDisplay = true
     }

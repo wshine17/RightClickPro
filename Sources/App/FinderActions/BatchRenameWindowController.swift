@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import Darwin
 import SwiftUI
 
 // MARK: - Pure Batch Rename Engine
@@ -96,7 +97,17 @@ public struct BatchRenameExecutionResult: Equatable, Sendable {
 
 public enum BatchRenameEngine {
     public static func buildPlan(urls: [URL], options: BatchRenameOptions) -> [BatchRenamePlanItem] {
-        let sourceSet = Set(urls.map { $0.standardizedFileURL.path })
+        var caseSensitivity: [URL: Bool] = [:]
+        func key(_ url: URL) -> String {
+            let dir = url.deletingLastPathComponent()
+            if caseSensitivity[dir] == nil {
+                caseSensitivity[dir] = (try? dir.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey])
+                    .volumeSupportsCaseSensitiveNames) ?? true
+            }
+            let path = url.standardizedFileURL.path
+            return caseSensitivity[dir] == false ? path.lowercased() : path
+        }
+        let sourceSet = Set(urls.map(key))
         var targetCounts: [String: Int] = [:]
         var staged: [(URL, URL, String, String)] = []
 
@@ -126,7 +137,7 @@ public enum BatchRenameEngine {
             let finalName = ext.isEmpty ? safeStem : "\(safeStem).\(ext)"
             let destURL = dir.appendingPathComponent(finalName)
             staged.append((url, destURL, url.lastPathComponent, finalName))
-            targetCounts[destURL.standardizedFileURL.path, default: 0] += 1
+            targetCounts[key(destURL), default: 0] += 1
         }
 
         let fm = FileManager.default
@@ -134,10 +145,10 @@ public enum BatchRenameEngine {
             var conflict: String?
             if newName.isEmpty || newName.contains("/") || newName == "." || newName == ".." {
                 conflict = "文件名不合法"
-            } else if targetCounts[dest.standardizedFileURL.path, default: 0] > 1 {
+            } else if targetCounts[key(dest), default: 0] > 1 {
                 conflict = "目标名称重复"
             } else if src.standardizedFileURL.path != dest.standardizedFileURL.path
-                        && !sourceSet.contains(dest.standardizedFileURL.path)
+                        && !sourceSet.contains(key(dest))
                         && fm.fileExists(atPath: dest.path) {
                 conflict = "目标文件已存在"
             }
@@ -153,56 +164,77 @@ public enum BatchRenameEngine {
     }
 
     public static func execute(plan: [BatchRenamePlanItem]) -> BatchRenameExecutionResult {
-        let fm = FileManager.default
-        let actionable = plan.filter { $0.hasChange && $0.conflictReason == nil }
-        var tempItems: [(item: BatchRenamePlanItem, tempURL: URL)] = []
-        var failures: [BatchOperationFailure] = []
-
-        // Phase 1: move to unique temporary names to handle swaps cleanly (e.g. a.txt <-> b.txt).
-        for item in actionable {
-            let tempName = ".rcp_rename_\(UUID().uuidString)"
-            let tempURL = item.sourceURL.deletingLastPathComponent().appendingPathComponent(tempName)
-            do {
-                try fm.moveItem(at: item.sourceURL, to: tempURL)
-                tempItems.append((item, tempURL))
-            } catch {
-                failures.append(BatchOperationFailure(path: item.sourceURL.path, reason: error.localizedDescription))
-            }
+        let conflicts = plan.compactMap { item in
+            item.conflictReason.map { BatchOperationFailure(path: item.sourceURL.path, reason: $0) }
         }
-
-        // Phase 2: move from temporary names to final destinations.
-        var applied: [(source: URL, destination: URL)] = []
-        for entry in tempItems {
-            do {
-                try fm.moveItem(at: entry.tempURL, to: entry.item.destinationURL)
-                applied.append((source: entry.item.sourceURL, destination: entry.item.destinationURL))
-            } catch {
-                // Roll back this item if final move fails.
-                try? fm.moveItem(at: entry.tempURL, to: entry.item.sourceURL)
-                failures.append(BatchOperationFailure(path: entry.item.sourceURL.path, reason: error.localizedDescription))
-            }
-        }
-        return BatchRenameExecutionResult(appliedPairs: applied, failures: failures)
+        guard conflicts.isEmpty else { return .init(appliedPairs: [], failures: conflicts) }
+        return transact(plan.filter(\.hasChange).map { ($0.sourceURL, $0.destinationURL) })
     }
 
     public static func undo(pairs: [(source: URL, destination: URL)]) -> Int {
-        let fm = FileManager.default
-        var temps: [(orig: URL, dest: URL, temp: URL)] = []
-        for pair in pairs {
-            let tempURL = pair.destination.deletingLastPathComponent().appendingPathComponent(".rcp_undo_\(UUID().uuidString)")
-            if (try? fm.moveItem(at: pair.destination, to: tempURL)) != nil {
-                temps.append((pair.source, pair.destination, tempURL))
-            }
+        undoResult(pairs: pairs).appliedPairs.count
+    }
+
+    static func undoResult(pairs: [(source: URL, destination: URL)]) -> BatchRenameExecutionResult {
+        transact(pairs.map { ($0.destination, $0.source) })
+    }
+
+    // All moves stay in one directory. Check for collisions atomically, including during rollback.
+    private static func move(_ from: URL, _ to: URL) throws {
+        guard renamex_np(from.path, to.path, UInt32(RENAME_EXCL)) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
-        var restored = 0
-        for t in temps {
-            if (try? fm.moveItem(at: t.temp, to: t.orig)) != nil {
-                restored += 1
-            } else {
-                try? fm.moveItem(at: t.temp, to: t.dest)
+    }
+
+    private static func transact(_ pairs: [(source: URL, destination: URL)]) -> BatchRenameExecutionResult {
+        var staged: [URL] = []
+        var published = 0
+        var path = ""
+        do {
+            for pair in pairs {
+                path = pair.source.path
+                let tmp = pair.source.deletingLastPathComponent().appendingPathComponent(".rcp_rename_\(UUID())")
+                try move(pair.source, tmp)
+                staged.append(tmp)
             }
+            for i in pairs.indices {
+                path = pairs[i].destination.path
+                try move(staged[i], pairs[i].destination)
+                published += 1
+            }
+            return .init(appliedPairs: pairs, failures: [])
+        } catch {
+            var failures = [BatchOperationFailure(path: path, reason: error.localizedDescription)]
+            // First free every original name that was reused as a destination.
+            var stranded = Set<Int>()
+            for i in (0..<published).reversed() {
+                do { try move(pairs[i].destination, staged[i]) }
+                catch {
+                    stranded.insert(i)
+                    failures.append(.init(path: pairs[i].destination.path, reason: "无法回退，文件仍在目标位置"))
+                }
+            }
+            for i in staged.indices.reversed() where !stranded.contains(i) {
+                do { try move(staged[i], pairs[i].source) }
+                catch {
+                    let recovered = staged[i].deletingLastPathComponent().appendingPathComponent("RightClickPro-Recovered-\(UUID())")
+                    do {
+                        try move(staged[i], recovered)
+                        failures.append(.init(path: recovered.path, reason: "原名无法恢复，文件另存于"))
+                    } catch {
+                        failures.append(.init(path: staged[i].path, reason: "无法恢复，请手动找回暂存文件"))
+                    }
+                }
+            }
+            return .init(appliedPairs: [], failures: failures)
         }
-        return restored
+    }
+
+    static func showFailures(_ failures: [BatchOperationFailure]) {
+        let alert = NSAlert()
+        alert.messageText = failures.count > 1 ? "重命名未完成，请检查以下文件" : "重命名未完成，文件名保持原状"
+        alert.informativeText = failures.map { "\($0.reason)  \($0.path)" }.joined(separator: "\n")
+        alert.runModal()
     }
 }
 
@@ -342,23 +374,29 @@ private struct BatchRenameView: View {
             HStack {
                 if !lastAppliedPairs.isEmpty {
                     Button("撤销本次重命名（\(lastAppliedPairs.count)）") {
-                        let restored = BatchRenameEngine.undo(pairs: lastAppliedPairs)
-                        urls = lastAppliedPairs.map(\.source)
+                        let result = BatchRenameEngine.undoResult(pairs: lastAppliedPairs)
+                        guard result.failures.isEmpty else {
+                            BatchRenameEngine.showFailures(result.failures)
+                            return
+                        }
+                        let restored = Dictionary(uniqueKeysWithValues: lastAppliedPairs.map { ($0.destination, $0.source) })
+                        urls = urls.map { restored[$0] ?? $0 }
                         lastAppliedPairs = []
-                        ToastHUD.show("已撤销并恢复 \(restored) 项文件名")
+                        ToastHUD.show("已撤销并恢复 \(result.appliedPairs.count) 项文件名")
                     }
                 }
                 Spacer()
                 Button("取消", action: onClose)
                     .keyboardShortcut(.cancelAction)
                 Button("执行重命名（\(changeCount) 项）") {
-                    let result = BatchRenameEngine.execute(plan: plan)
-                    lastAppliedPairs = result.appliedPairs
+                    let preview = plan
+                    let result = BatchRenameEngine.execute(plan: preview)
                     if result.failures.isEmpty {
-                        urls = plan.map { $0.hasChange && $0.conflictReason == nil ? $0.destinationURL : $0.sourceURL }
+                        lastAppliedPairs = result.appliedPairs
+                        urls = preview.map { $0.hasChange && $0.conflictReason == nil ? $0.destinationURL : $0.sourceURL }
                         ToastHUD.show("已完成 \(result.appliedPairs.count) 项重命名")
                     } else {
-                        ToastHUD.show("重命名完成（成功 \(result.appliedPairs.count) / 失败 \(result.failures.count)）", duration: 3.0)
+                        BatchRenameEngine.showFailures(result.failures)
                     }
                 }
                 .buttonStyle(.borderedProminent)

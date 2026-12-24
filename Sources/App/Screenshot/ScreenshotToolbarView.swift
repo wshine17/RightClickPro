@@ -170,7 +170,7 @@ public final class ScreenshotToolbarView: NSVisualEffectView {
 
         mainRow.addArrangedSubview(makeDivider())
 
-        let autoRedactBtn = makeIconButton(symbol: "checkmark.shield", tooltip: "一键智能隐私打码（自动识别手机/邮箱/证件/密钥）") { [weak self] in
+        let autoRedactBtn = makeIconButton(symbol: "checkmark.shield", tooltip: "离线识别并用黑色遮挡敏感信息，分享前请复核") { [weak self] in
             guard let self = self else { return }
             self.delegate?.toolbarDidTriggerAutoRedact(self)
         }

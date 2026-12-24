@@ -328,6 +328,16 @@ public final class AnnotationDocument {
         redoStack.removeAll()
     }
 
+    func applyAutoRedactions(_ rects: [CGRect]) {
+        guard !rects.isEmpty else { return }
+        beginSnapshot()
+        items.append(contentsOf: rects.map { rect in
+            AnnotationItem(tool: .solidRedact, startPoint: rect.origin,
+                           endPoint: CGPoint(x: rect.maxX, y: rect.maxY),
+                           colorHex: "#000000", lineWidth: 4)
+        })
+    }
+
     public func push(_ item: AnnotationItem) {
         undoStack.append(items)
         redoStack.removeAll()

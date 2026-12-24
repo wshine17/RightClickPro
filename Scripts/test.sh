@@ -36,6 +36,7 @@ SOURCES=(
   "$ROOT/Sources/App/UI/PreferencesView.swift"
   "$ROOT/Tests/StitchRegression.swift"
   "$ROOT/Tests/OverlayRegression.swift"
+  "$ROOT/Tests/StabilityRegression.swift"
   "$ROOT/Tests/CoreTests.swift"
 )
 

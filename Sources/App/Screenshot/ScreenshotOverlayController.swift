@@ -289,6 +289,9 @@ final class OverlayWindow: NSWindow {
         display: CapturedDisplay,
         windowRects: [CGRect],
         windowInfos: [CapturedWindowInfo] = [],
+        capturePreview: @escaping @MainActor (CGWindowID) async throws -> CGImage = {
+            try await ScreenCaptureEngine.captureIndependentWindow(windowID: $0)
+        },
         lastSelectionGlobalRect: CGRect?,
         saveDirectory: URL?,
         mode: ScreenshotCompletionMode,
@@ -301,6 +304,7 @@ final class OverlayWindow: NSWindow {
             display: display,
             windowRects: windowRects,
             windowInfos: windowInfos,
+            capturePreview: capturePreview,
             lastSelectionGlobalRect: lastSelectionGlobalRect,
             saveDirectory: saveDirectory,
             mode: mode,
@@ -339,6 +343,11 @@ final class OverlayWindow: NSWindow {
         makeFirstResponder(overlayView)
     }
 
+    override func close() {
+        overlayView.isClosed = true
+        super.close()
+    }
+
     override func sendEvent(_ event: NSEvent) {
         if event.type == .keyDown && event.keyCode == 48 && !overlayView.isEditingTextInput && overlayView.handleTabKey(reverse: event.modifierFlags.contains(.shift)) {
             return
@@ -371,6 +380,8 @@ private final class OverlayCanvasView: NSView {
     private let display: CapturedDisplay
     private let windowRects: [CGRect]
     private let windowInfos: [CapturedWindowInfo]
+    private let capturePreview: @MainActor (CGWindowID) async throws -> CGImage
+    var isClosed = false
     private let lastSelectionGlobalRect: CGRect?
     private let saveDirectory: URL?
     private let mode: ScreenshotCompletionMode
@@ -401,7 +412,26 @@ private final class OverlayCanvasView: NSView {
     private var isTabPenetrating: Bool = false
     private var isRulerMode: Bool = false
     private var cycledWindow: CGRect?
-    private var selectionRect: CGRect?
+    private var scanning = false
+    private var selectionRevision = 0
+    private var selectionRect: CGRect? {
+        didSet {
+            guard oldValue != selectionRect else { return }
+            selectionRevision &+= 1
+            selectedWindowInfo = nil
+            selectedWindowImage = nil
+        }
+    }
+
+    private var awaitingWindow: Bool {
+        selectedWindowInfo != nil && selectedWindowImage == nil
+    }
+
+    private var readyForOutput: Bool {
+        if scanning { ToastHUD.show("请等待扫描完成后再导出"); return false }
+        if awaitingWindow { ToastHUD.show("正在载入选中窗口，请稍候"); return false }
+        return true
+    }
 
     var isEditingTextInput: Bool {
         inlineTextField != nil || dimensionEditorView != nil
@@ -433,7 +463,8 @@ private final class OverlayCanvasView: NSView {
         sessionID: UInt64,
         display: CapturedDisplay,
         windowRects: [CGRect],
-        windowInfos: [CapturedWindowInfo] = [],
+        windowInfos: [CapturedWindowInfo],
+        capturePreview: @escaping @MainActor (CGWindowID) async throws -> CGImage,
         lastSelectionGlobalRect: CGRect?,
         saveDirectory: URL?,
         mode: ScreenshotCompletionMode,
@@ -444,6 +475,7 @@ private final class OverlayCanvasView: NSView {
         self.sessionID = sessionID
         self.display = display
         self.windowRects = ScreenCaptureEngine.localWindowRects(windowRects, screen: display.screenFrame)
+        self.capturePreview = capturePreview
         self.windowInfos = ScreenCaptureEngine.localWindowInfos(windowInfos, screen: display.screenFrame)
         self.lastSelectionGlobalRect = lastSelectionGlobalRect
         self.saveDirectory = saveDirectory
@@ -592,9 +624,12 @@ private final class OverlayCanvasView: NSView {
         let ratioTag = (aspectPreset == .free) ? "" : " · \(aspectPreset.rawValue)"
         let hintTag: String
         if showHint {
-            hintTag = "  " + (scrollHint ?? "双击完成 · S 长截图 · 方向键微调")
+            let hint = selectedWindowInfo == nil ? "双击完成 · S 长截图 · 方向键微调" : "独立窗口 · 双击完成"
+            hintTag = "  " + (awaitingWindow ? "正在载入选中窗口…" : scrollHint ?? hint)
         } else if isTabPenetrating, let info = hoveredWindowInfo, !info.appName.isEmpty {
-            hintTag = "  \(info.appName) · 穿透预览"
+            let state = windowImageCache[info.windowID] != nil ? "穿透预览" :
+                (loadingWindowIDs.contains(info.windowID) ? "载入中…" : "预览不可用")
+            hintTag = "  \(info.appName) · \(mode == .regionCallback ? "选取范围" : state)"
         } else {
             hintTag = ""
         }
@@ -722,6 +757,8 @@ private final class OverlayCanvasView: NSView {
         guard selectionRect == nil else { return }
         mouseLocation = CGPoint(x: -1, y: -1)
         hoveredWindowLocalRect = nil
+        hoveredWindowInfo = nil
+        isTabPenetrating = false
         cycledWindow = nil
         needsDisplay = true
     }
@@ -744,6 +781,7 @@ private final class OverlayCanvasView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        guard !awaitingWindow else { return }
         scrollHint = nil
         commitInlineTextIfNeeded()
         dismissDimensionEditor()
@@ -840,8 +878,6 @@ private final class OverlayCanvasView: NSView {
 
         case .movingSelection(let offset):
             guard let sel = selectionRect else { break }
-            selectedWindowInfo = nil
-            selectedWindowImage = nil
             var newOrigin = CGPoint(x: pt.x - offset.x, y: pt.y - offset.y)
             newOrigin.x = max(0, min(bounds.width - sel.width, newOrigin.x))
             newOrigin.y = max(0, min(bounds.height - sel.height, newOrigin.y))
@@ -850,8 +886,6 @@ private final class OverlayCanvasView: NSView {
             needsDisplay = true
 
         case .resizing(let handle, let orig):
-            selectedWindowInfo = nil
-            selectedWindowImage = nil
             selectionRect = resizedRect(from: orig, handle: handle, to: pt)
             positionToolbar()
             needsDisplay = true
@@ -901,12 +935,14 @@ private final class OverlayCanvasView: NSView {
             if dist < 4 {
                 updateHoveredWindow(at: pt)
                 selectionRect = hoveredWindowLocalRect
-                if let info = hoveredWindowInfo {
+                if mode != .regionCallback, isTabPenetrating, let info = hoveredWindowInfo {
                     selectedWindowInfo = info
-                    if let cached = windowImageCache[info.windowID] {
-                        selectedWindowImage = cached
-                    } else if isTabPenetrating {
-                        fetchIndependentWindowPreview(for: info, selectOnComplete: true)
+                    selectedWindowImage = windowImageCache[info.windowID]
+                    if awaitingWindow {
+                        fetchIndependentWindowPreview(for: info)
+                        dragMode = .none
+                        needsDisplay = true
+                        return
                     }
                 }
             } else {
@@ -980,6 +1016,7 @@ private final class OverlayCanvasView: NSView {
             return
         }
 
+        if awaitingWindow && event.keyCode != 53 { return }
         if event.keyCode == 53 { // Esc
             if dimensionEditorView != nil {
                 dismissDimensionEditor()
@@ -1016,8 +1053,6 @@ private final class OverlayCanvasView: NSView {
 
         // Arrow key pixel-precise selection nudge (1 native pixel, Shift = 10 pixels)
         if let sel = selectionRect?.standardized, [123, 124, 125, 126].contains(event.keyCode) {
-            selectedWindowInfo = nil
-            selectedWindowImage = nil
             let stepPx: CGFloat = flags.contains(.shift) ? 10.0 : 1.0
             let stepPt = stepPx / max(1.0, display.scale)
             var next = sel
@@ -1251,40 +1286,43 @@ private final class OverlayCanvasView: NSView {
     @discardableResult
     func handleTabKey(reverse: Bool) -> Bool {
         guard selectionRect == nil else { return false }
-        guard let next = ScreenCaptureEngine.nextWindowCycle(at: mouseLocation, in: windowRects, current: hoveredWindowLocalRect, reverse: reverse) else {
-            return false
+        if windowInfos.isEmpty {
+            guard let next = ScreenCaptureEngine.nextWindowCycle(at: mouseLocation, in: windowRects,
+                current: hoveredWindowLocalRect, reverse: reverse) else { return false }
+            hoveredWindowLocalRect = next
+        } else {
+            guard let next = ScreenCaptureEngine.nextWindowCycle(at: mouseLocation, in: windowInfos,
+                currentID: hoveredWindowInfo?.windowID, reverse: reverse) else { return false }
+            hoveredWindowInfo = next
+            hoveredWindowLocalRect = next.appKitRect
+            if mode != .regionCallback { fetchIndependentWindowPreview(for: next) }
         }
-        cycledWindow = next
-        hoveredWindowLocalRect = next
-        hoveredWindowInfo = windowInfos.first(where: { $0.appKitRect == next })
+        cycledWindow = hoveredWindowLocalRect
         isTabPenetrating = true
-        if let info = hoveredWindowInfo {
-            fetchIndependentWindowPreview(for: info, selectOnComplete: false)
-        }
         needsDisplay = true
         return true
     }
 
-    private func fetchIndependentWindowPreview(for info: CapturedWindowInfo, selectOnComplete: Bool) {
-        if let cached = windowImageCache[info.windowID] {
-            if selectOnComplete && selectedWindowInfo?.windowID == info.windowID {
-                selectedWindowImage = cached
-                needsDisplay = true
-            }
-            return
-        }
-        guard !loadingWindowIDs.contains(info.windowID) else { return }
-        loadingWindowIDs.insert(info.windowID)
-        Task { @MainActor [weak self] in
-            defer { self?.loadingWindowIDs.remove(info.windowID) }
-            guard let img = try? await ScreenCaptureEngine.captureIndependentWindow(windowID: info.windowID, includeShadow: false),
-                  let self = self
-            else { return }
-            self.windowImageCache[info.windowID] = img
-            if selectOnComplete && self.selectedWindowInfo?.windowID == info.windowID {
-                self.selectedWindowImage = img
-            }
+    private func fetchIndependentWindowPreview(for info: CapturedWindowInfo) {
+        let id = info.windowID
+        guard windowImageCache[id] == nil, loadingWindowIDs.insert(id).inserted else { return }
+        Task { @MainActor [weak self, capturePreview] in
+            guard self?.isClosed == false else { return }
+            let image = try? await capturePreview(id)
+            guard let self, !self.isClosed else { return }
+            self.loadingWindowIDs.remove(id)
+            self.windowImageCache[id] = image
             self.needsDisplay = true
+            // The click may have arrived while the Tab preview was still in flight.
+            guard self.selectedWindowInfo?.windowID == id else { return }
+            guard let image else {
+                self.selectionRect = nil
+                ToastHUD.show("无法读取选中窗口，请重新选择", duration: 2)
+                return
+            }
+            self.selectedWindowImage = image
+            if self.mode == .ocrOnly { self.performOCRAndFinish() }
+            else { self.showAndPositionToolbar() }
         }
     }
 
@@ -1327,7 +1365,6 @@ private final class OverlayCanvasView: NSView {
     private func updateHoveredWindow(at pt: CGPoint) {
         if let chosen = cycledWindow, chosen.contains(pt) {
             hoveredWindowLocalRect = chosen
-            hoveredWindowInfo = windowInfos.first(where: { $0.appKitRect == chosen })
             return
         }
         cycledWindow = nil
@@ -1504,9 +1541,7 @@ private final class OverlayCanvasView: NSView {
     }
 
     private func cropBaseImage(for sel: CGRect) -> CGImage? {
-        if let winImg = selectedWindowImage {
-            return winImg
-        }
+        if selectedWindowInfo != nil { return selectedWindowImage }
         let crop = CoordinateMath.appKitLocalToPixelCrop(
             sel,
             screenSize: bounds.size,
@@ -1523,6 +1558,7 @@ private final class OverlayCanvasView: NSView {
     }
 
     private func renderSelectedResultStrict() -> (image: CGImage, globalRect: CGRect)? {
+        guard readyForOutput else { return nil }
         commitInlineTextIfNeeded()
         guard let sel = selectionRect?.standardized,
               sel.width >= 2, sel.height >= 2,
@@ -1552,10 +1588,13 @@ private final class OverlayCanvasView: NSView {
     // MARK: - Unified Delivery Actions
 
     private func scrollSelection() {
+        guard readyForOutput else { return }
         guard mode == .interactive, let rect = selectionRect?.standardized, case .none = dragMode else { return }
         commitInlineTextIfNeeded()
         // Never start a live capture behind a redaction or discard edits.
-        if !document.items.isEmpty {
+        if selectedWindowInfo != nil {
+            scrollHint = "长截图需要可见内容，请将目标窗口置前后重新框选"
+        } else if !document.items.isEmpty {
             scrollHint = "请先撤销标注，长截图完成后可重新标注"
         } else if !ScrollingCaptureController.shared.canStart {
             scrollHint = "请先完成正在进行的长截图"
@@ -1569,6 +1608,7 @@ private final class OverlayCanvasView: NSView {
     }
 
     private func deliverAndFinish(intent: ScreenshotDeliveryIntent) {
+        guard readyForOutput else { return }
         if document.items.isEmpty,
            let info = selectedWindowInfo,
            let sel = selectionRect?.standardized,
@@ -1648,34 +1688,25 @@ extension OverlayCanvasView: ScreenshotToolbarDelegate {
     }
 
     func toolbarDidTriggerAutoRedact(_ toolbar: ScreenshotToolbarView) {
-        guard let sel = selectionRect?.standardized, let base = cropBaseImage(for: sel) else { return }
+        guard readyForOutput, let sel = selectionRect?.standardized, let base = cropBaseImage(for: sel) else { return }
+        let revision = selectionRevision
+        scanning = true
         ToastHUD.show("正在离线扫描敏感信息…", duration: 1.4)
-        Task {
+        Task { @MainActor in
+            defer { self.scanning = false }
             do {
                 let hits = try await AutoRedactionService.detectRedactionRects(in: base, logicalSize: sel.size)
-                await MainActor.run {
-                    if hits.isEmpty {
-                        ToastHUD.show("未检测到手机号、邮箱、证件号或密钥", duration: 2.2)
-                        return
-                    }
-                    self.document.beginSnapshot()
-                    for (_, rect) in hits {
-                        self.document.push(AnnotationItem(
-                            tool: .mosaic,
-                            startPoint: rect.origin,
-                            endPoint: CGPoint(x: rect.maxX, y: rect.maxY),
-                            colorHex: self.activeColorHex,
-                            lineWidth: max(4.0, self.activeLineWidth)
-                        ))
-                    }
-                    self.updateToolbarUndoRedo()
-                    self.needsDisplay = true
-                    ToastHUD.show("已自动打码 \(hits.count) 处敏感信息（可单独调整或 ⌘Z 撤销）", duration: 2.5)
+                guard !self.isClosed else { return }
+                guard self.selectionRevision == revision else {
+                    ToastHUD.show("选区已变化，请重新扫描")
+                    return
                 }
+                self.document.applyAutoRedactions(hits.map(\.1))
+                self.updateToolbarUndoRedo()
+                self.needsDisplay = true
+                ToastHUD.show("已遮挡 \(hits.count) 处，分享前请人工复核", duration: 2.5)
             } catch {
-                await MainActor.run {
-                    ToastHUD.show("扫描失败：\(error.localizedDescription)", duration: 2.5)
-                }
+                ToastHUD.show("扫描失败，请手动遮挡敏感信息", duration: 2.5)
             }
         }
     }
