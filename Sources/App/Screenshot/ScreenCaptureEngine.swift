@@ -79,6 +79,20 @@ public struct CapturedDisplay {
     }
 }
 
+public struct CapturedWindowInfo: Equatable, Sendable {
+    public let windowID: CGWindowID
+    public let appName: String
+    public let title: String
+    public let appKitRect: CGRect
+
+    public init(windowID: CGWindowID, appName: String, title: String, appKitRect: CGRect) {
+        self.windowID = windowID
+        self.appName = appName
+        self.title = title
+        self.appKitRect = appKitRect
+    }
+}
+
 public enum ScreenCaptureError: LocalizedError {
     case permissionDenied
     case noDisplaysFound
@@ -238,8 +252,33 @@ public enum ScreenCaptureEngine {
         }
     }
 
-    /// Returns on-screen visible window bounds in AppKit global coordinates, front-to-back.
-    public static func visibleWindowRects(primaryHeight: CGFloat) async -> [CGRect] {
+    /// Captures a single window's independent backing store (works even when covered by other windows).
+    @MainActor
+    public static func captureIndependentWindow(windowID: CGWindowID, includeShadow: Bool = false) async throws -> CGImage {
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
+        guard let scWindow = content.windows.first(where: { $0.windowID == windowID }) else {
+            throw ScreenCaptureError.captureFailed("未找到目标窗口缓存")
+        }
+        let filter = SCContentFilter(desktopIndependentWindow: scWindow)
+        let config = SCStreamConfiguration()
+        let scale = NSScreen.screens.first(where: {
+            let f = scWindow.frame
+            let primaryH = primaryScreenHeight()
+            let appKit = CoordinateMath.quartzToAppKit(f, primaryScreenHeight: primaryH)
+            return $0.frame.intersects(appKit)
+        })?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        config.width = max(1, Int((scWindow.frame.width * scale).rounded()))
+        config.height = max(1, Int((scWindow.frame.height * scale).rounded()))
+        config.showsCursor = false
+        config.captureResolution = .best
+        config.colorSpaceName = CGColorSpace.sRGB
+        config.scalesToFit = false
+        config.ignoreShadowsSingleWindow = !includeShadow
+        return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+    }
+
+    /// Returns on-screen visible window info in AppKit global coordinates, front-to-back.
+    public static func visibleWindowInfos(primaryHeight: CGFloat) async -> [CapturedWindowInfo] {
         let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
         guard let infoList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
             return []
@@ -247,7 +286,7 @@ public enum ScreenCaptureEngine {
 
         let primaryH = primaryHeight
         let ownPID = ProcessInfo.processInfo.processIdentifier
-        var rects: [CGRect] = []
+        var infos: [CapturedWindowInfo] = []
 
         for info in infoList {
             // Standard and floating windows, dialogs and popup menus. Ignore
@@ -266,13 +305,26 @@ public enum ScreenCaptureEngine {
             guard let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
                   let quartzRect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
                   quartzRect.width >= 20,
-                  quartzRect.height >= 20
+                  quartzRect.height >= 20,
+                  let num = info[kCGWindowNumber as String] as? NSNumber
             else {
                 continue
             }
-            rects.append(CoordinateMath.quartzToAppKit(quartzRect, primaryScreenHeight: primaryH))
+            let appName = info[kCGWindowOwnerName as String] as? String ?? ""
+            let title = info[kCGWindowName as String] as? String ?? ""
+            infos.append(CapturedWindowInfo(
+                windowID: CGWindowID(num.uint32Value),
+                appName: appName,
+                title: title,
+                appKitRect: CoordinateMath.quartzToAppKit(quartzRect, primaryScreenHeight: primaryH)
+            ))
         }
-        return rects
+        return infos
+    }
+
+    /// Returns on-screen visible window bounds in AppKit global coordinates, front-to-back.
+    public static func visibleWindowRects(primaryHeight: CGFloat) async -> [CGRect] {
+        await visibleWindowInfos(primaryHeight: primaryHeight).map(\.appKitRect)
     }
 
     /// Preserve WindowServer front-to-back order. Discard off-screen slivers
@@ -288,10 +340,42 @@ public enum ScreenCaptureEngine {
         return local
     }
 
+    public static func localWindowInfos(_ infos: [CapturedWindowInfo], screen: CGRect) -> [CapturedWindowInfo] {
+        var local: [CapturedWindowInfo] = []
+        var seenRects: [CGRect] = []
+        for info in infos {
+            let clipped = info.appKitRect.intersection(screen)
+            guard !clipped.isNull, clipped.width >= 20, clipped.height >= 20 else { continue }
+            let itemRect = clipped.offsetBy(dx: -screen.minX, dy: -screen.minY)
+            if !seenRects.contains(itemRect) {
+                seenRects.append(itemRect)
+                local.append(CapturedWindowInfo(
+                    windowID: info.windowID,
+                    appName: info.appName,
+                    title: info.title,
+                    appKitRect: itemRect
+                ))
+            }
+        }
+        return local
+    }
+
     public static func windowHit(at point: CGPoint, in rects: [CGRect], skipping current: CGRect? = nil) -> CGRect? {
         let hits = rects.lazy.filter { $0.contains(point) }
         guard let current else { return hits.first }
         return hits.drop(while: { $0 != current }).dropFirst().first ?? hits.first
+    }
+
+    /// Cycles overlapping windows under `point`; if only 0-1 window lies under `point`, cycles across ALL windows on screen.
+    public static func nextWindowCycle(at point: CGPoint, in rects: [CGRect], current: CGRect?, reverse: Bool = false) -> CGRect? {
+        guard !rects.isEmpty else { return nil }
+        let overlapped = rects.filter { $0.contains(point) }
+        let pool = overlapped.count > 1 ? overlapped : rects
+        guard let current = current, let idx = pool.firstIndex(of: current) else {
+            return reverse ? pool.last : pool.first
+        }
+        let nextIdx = reverse ? (idx - 1 + pool.count) % pool.count : (idx + 1) % pool.count
+        return pool[nextIdx]
     }
 
     public static func playCaptureSound() {

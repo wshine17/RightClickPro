@@ -255,6 +255,7 @@ public final class ScreenshotDeliveryService: @unchecked Sendable {
             if config.showCompletionToast && didCopy {
                 ToastHUD.show("已复制到剪贴板")
             }
+            QuickAccessOverlayController.shared.present(image: image, savedURL: nil)
             return
         }
 
@@ -284,6 +285,7 @@ public final class ScreenshotDeliveryService: @unchecked Sendable {
                             ToastHUD.show("已保存：\(savedURL.lastPathComponent)")
                         }
                     }
+                    QuickAccessOverlayController.shared.present(image: image, savedURL: savedURL)
                 }
             } catch {
                 DispatchQueue.main.async {
@@ -364,6 +366,7 @@ public final class ScreenshotDeliveryService: @unchecked Sendable {
                     if config.showCompletionToast {
                         ToastHUD.show("已保存：\(finalURL.lastPathComponent)")
                     }
+                    QuickAccessOverlayController.shared.present(image: image, savedURL: finalURL)
                 }
             } catch {
                 DispatchQueue.main.async {

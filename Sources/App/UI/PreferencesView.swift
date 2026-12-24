@@ -304,21 +304,23 @@ final class PreferencesViewModel: ObservableObject {
             return
         }
         DispatchQueue.global(qos: .userInitiated).async {
-            let p1 = Process()
-            p1.executableURL = URL(fileURLWithPath: "/usr/bin/pluginkit")
-            p1.arguments = ["-a", appexURL.path]
-            try? p1.run()
-            p1.waitUntilExit()
+            func run(_ tool: String, _ args: [String]) {
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: tool)
+                p.arguments = args
+                try? p.run()
+                p.waitUntilExit()
+            }
 
-            let p2 = Process()
-            p2.executableURL = URL(fileURLWithPath: "/usr/bin/pluginkit")
-            p2.arguments = ["-e", "use", "-i", "com.local.RightClickPro.FinderSync"]
-            try? p2.run()
-            p2.waitUntilExit()
+            // Detach and terminate ONLY our own stale XPC helper so Finder reloads the newest .appex (never killall Finder).
+            run("/usr/bin/pluginkit", ["-e", "ignore", "-i", "com.local.RightClickPro.FinderSync"])
+            run("/usr/bin/pkill", ["-x", "RightClickProFinderSync"])
+            run("/usr/bin/pluginkit", ["-a", appexURL.path])
+            run("/usr/bin/pluginkit", ["-e", "use", "-i", "com.local.RightClickPro.FinderSync"])
 
             DispatchQueue.main.async {
                 self.refreshPermissions()
-                ToastHUD.show("已刷新访达扩展注册")
+                ToastHUD.show("已重载访达扩展（下次右键立即生效）")
             }
         }
     }
@@ -468,6 +470,29 @@ private struct SaveAndPrivacyTab: View {
                     .onChange(of: viewModel.config.screenshot.revealInFinderAfterSave) { _, _ in viewModel.save() }
                 Toggle("显示像素放大镜与 HEX/RGB 取色器", isOn: $viewModel.config.screenshot.showMagnifier)
                     .onChange(of: viewModel.config.screenshot.showMagnifier) { _, _ in viewModel.save() }
+                Toggle("Tab 穿透单窗口截图保留原生阴影与圆角", isOn: $viewModel.config.screenshot.captureWindowWithShadow)
+                    .onChange(of: viewModel.config.screenshot.captureWindowWithShadow) { _, _ in viewModel.save() }
+            }
+
+            Section("截屏后角落悬浮缩略图（可拖拽至微信 / 邮件 / 浏览器）") {
+                Toggle("启用角落悬浮缩略图", isOn: $viewModel.config.screenshot.enableQuickAccessOverlay)
+                    .onChange(of: viewModel.config.screenshot.enableQuickAccessOverlay) { _, _ in viewModel.save() }
+                Picker("停留位置", selection: $viewModel.config.screenshot.quickAccessCorner) {
+                    ForEach(QuickAccessCorner.allCases) { corner in
+                        Text(corner.displayName).tag(corner)
+                    }
+                }
+                .disabled(!viewModel.config.screenshot.enableQuickAccessOverlay)
+                .onChange(of: viewModel.config.screenshot.quickAccessCorner) { _, _ in viewModel.save() }
+                Picker("最多保留张数", selection: $viewModel.config.screenshot.quickAccessMaxItems) {
+                    Text("最近 1 张").tag(1)
+                    Text("最近 2 张").tag(2)
+                    Text("最近 3 张").tag(3)
+                    Text("最近 4 张").tag(4)
+                    Text("最近 5 张").tag(5)
+                }
+                .disabled(!viewModel.config.screenshot.enableQuickAccessOverlay)
+                .onChange(of: viewModel.config.screenshot.quickAccessMaxItems) { _, _ in viewModel.save() }
             }
 
             Section("截图历史与隐私") {
@@ -777,6 +802,10 @@ private struct FinderMenuSettingsTab: View {
                     .onChange(of: viewModel.config.finder.enableScreenshotActions) { _, _ in viewModel.save() }
                 Toggle("选中图片时显示「图片格式转换 (PNG/JPG/HEIC) 与生成 .icns」", isOn: $viewModel.config.finder.enableImageTools)
                     .onChange(of: viewModel.config.finder.enableImageTools) { _, _ in viewModel.save() }
+                Toggle("PDF 工具（图片合并转 PDF / PDF 转 PNG·JPG 图片）", isOn: $viewModel.config.finder.enablePDFTools)
+                    .onChange(of: viewModel.config.finder.enablePDFTools) { _, _ in viewModel.save() }
+                Toggle("一键压缩为 ZIP 文档", isOn: $viewModel.config.finder.enableZipArchive)
+                    .onChange(of: viewModel.config.finder.enableZipArchive) { _, _ in viewModel.save() }
             }
 
             Section("精简高频右键功能（访达与 ⌥R 快捷面板同步生效）") {
@@ -798,6 +827,12 @@ private struct FinderMenuSettingsTab: View {
                     .onChange(of: viewModel.config.finder.enableCommonPaths) { _, _ in viewModel.save() }
                 Toggle("隐藏 / 显示文件开关", isOn: $viewModel.config.finder.enableHiddenFileToggle)
                     .onChange(of: viewModel.config.finder.enableHiddenFileToggle) { _, _ in viewModel.save() }
+                Toggle("查看文件 / 媒体信息与 MD5/SHA-256 校验值", isOn: $viewModel.config.finder.enableFileInfoInspector)
+                    .onChange(of: viewModel.config.finder.enableFileInfoInspector) { _, _ in viewModel.save() }
+                Toggle("批量重命名（预览 / 冲突检测 / 一键撤销）", isOn: $viewModel.config.finder.enableBatchRename)
+                    .onChange(of: viewModel.config.finder.enableBatchRename) { _, _ in viewModel.save() }
+                Toggle("自定义右键脚本（默认关闭，支持 {dir} / {paths}）", isOn: $viewModel.config.finder.enableCustomScripts)
+                    .onChange(of: viewModel.config.finder.enableCustomScripts) { _, _ in viewModel.save() }
             }
         }
         .formStyle(.grouped)
@@ -809,15 +844,48 @@ private struct TemplatesAndPathsTab: View {
 
     var body: some View {
         VStack(spacing: 12) {
-            GroupBox("新建文件模板") {
+            GroupBox("新建文件模板（可置顶或调整顺序，右键菜单将严格按此排序）") {
                 VStack(spacing: 6) {
                     List {
-                        ForEach($viewModel.config.finder.newFileTemplates) { $tpl in
-                            HStack {
-                                Toggle("", isOn: $tpl.enabled).labelsHidden().onChange(of: tpl.enabled) { _, _ in viewModel.save() }
+                        ForEach(Array(viewModel.config.finder.newFileTemplates.enumerated()), id: \.element.id) { idx, tpl in
+                            HStack(spacing: 6) {
+                                Text("\(idx + 1).")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundColor(.secondary)
+                                    .frame(width: 20, alignment: .trailing)
+                                Toggle("", isOn: Binding(
+                                    get: { tpl.enabled },
+                                    set: { val in
+                                        if let i = viewModel.config.finder.newFileTemplates.firstIndex(where: { $0.id == tpl.id }) {
+                                            viewModel.config.finder.newFileTemplates[i].enabled = val
+                                            viewModel.save()
+                                        }
+                                    }
+                                )).labelsHidden()
                                 Text(tpl.displayName)
                                 Spacer()
                                 Text(".\(tpl.fileExtension)").foregroundColor(.secondary).font(.caption)
+                                Button {
+                                    viewModel.config.finder.pinTemplateToTop(id: tpl.id)
+                                    viewModel.save()
+                                } label: { Image(systemName: "arrow.up.to.line") }
+                                .buttonStyle(.borderless)
+                                .help("置顶到第一位")
+                                .disabled(idx == 0)
+                                Button {
+                                    viewModel.config.finder.moveTemplate(id: tpl.id, direction: -1)
+                                    viewModel.save()
+                                } label: { Image(systemName: "chevron.up") }
+                                .buttonStyle(.borderless)
+                                .help("上移一位")
+                                .disabled(idx == 0)
+                                Button {
+                                    viewModel.config.finder.moveTemplate(id: tpl.id, direction: 1)
+                                    viewModel.save()
+                                } label: { Image(systemName: "chevron.down") }
+                                .buttonStyle(.borderless)
+                                .help("下移一位")
+                                .disabled(idx == viewModel.config.finder.newFileTemplates.count - 1)
                                 Button(role: .destructive) {
                                     viewModel.config.finder.newFileTemplates.removeAll { $0.id == tpl.id }
                                     viewModel.save()
@@ -826,7 +894,18 @@ private struct TemplatesAndPathsTab: View {
                             }
                         }
                     }
-                    HStack { Spacer(); Button("添加自定义模板文件…") { viewModel.addCustomTemplate() } }
+                    HStack {
+                        if !viewModel.config.finder.newFileTemplates.contains(where: { $0.fileExtension.lowercased() == "pdf" }) {
+                            Button("添加空白 PDF 模板") {
+                                viewModel.config.finder.newFileTemplates.append(
+                                    FileTemplateItem(id: "tpl-pdf", displayName: "PDF 文档 (.pdf)", fileExtension: "pdf")
+                                )
+                                viewModel.save()
+                            }
+                        }
+                        Spacer()
+                        Button("添加自定义模板文件…") { viewModel.addCustomTemplate() }
+                    }
                 }
             }
 
@@ -850,8 +929,61 @@ private struct TemplatesAndPathsTab: View {
                     HStack { Spacer(); Button("添加常用目录…") { viewModel.addCommonPath() } }
                 }
             }
+
+            GroupBox("自定义右键脚本（支持 {dir} 与 {paths} 占位符）") {
+                CustomScriptsEditorView(viewModel: viewModel)
+            }
         }
         .padding(.vertical, 6)
+    }
+}
+
+private struct CustomScriptsEditorView: View {
+    @ObservedObject var viewModel: PreferencesViewModel
+    @State private var newName: String = ""
+    @State private var newCommand: String = ""
+
+    var body: some View {
+        VStack(spacing: 6) {
+            List {
+                ForEach($viewModel.config.finder.customScripts) { $script in
+                    HStack(spacing: 8) {
+                        Toggle("", isOn: $script.enabled).labelsHidden()
+                            .onChange(of: script.enabled) { _, _ in viewModel.save() }
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(script.displayName).font(.body)
+                            Text(script.command)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        Spacer()
+                        Button(role: .destructive) {
+                            viewModel.config.finder.customScripts.removeAll { $0.id == script.id }
+                            viewModel.save()
+                        } label: { Image(systemName: "trash") }
+                        .buttonStyle(.borderless)
+                    }
+                }
+            }
+            HStack(spacing: 6) {
+                TextField("名称（如：打包 ZIP）", text: $newName)
+                    .frame(width: 140)
+                TextField("命令（如：zip -r {dir}/archive.zip {paths}）", text: $newCommand)
+                    .font(.system(size: 11.5, design: .monospaced))
+                Button("添加") {
+                    let name = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let cmd = newCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !name.isEmpty, !cmd.isEmpty else { return }
+                    viewModel.config.finder.customScripts.append(CustomScriptActionItem(displayName: name, command: cmd, enabled: true))
+                    viewModel.config.finder.enableCustomScripts = true
+                    viewModel.save()
+                    newName = ""
+                    newCommand = ""
+                }
+            }
+        }
     }
 }
 

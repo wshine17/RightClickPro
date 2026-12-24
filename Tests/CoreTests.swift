@@ -3,6 +3,7 @@ import CoreGraphics
 import CoreMedia
 import Foundation
 import ImageIO
+import PDFKit
 
 func assertEqual<T: Equatable>(_ actual: T, _ expected: T, _ name: String) {
     if actual == expected {
@@ -597,7 +598,159 @@ func runAllTests() async throws {
     let clampedExact = CoordinateMath.resizedSelectionRect(startSel, targetPixelWidth: 4000, targetPixelHeight: 3000, screenSize: CGSize(width: 1000, height: 800), scale: 2.0)
     assertEqual(clampedExact, CGRect(x: 0, y: 0, width: 1000, height: 800), "resizedSelectionRect clamps to screen bounds")
 
-    print("\n🎉 All RightClickPro v1.3.0 core & regression tests PASSED!")
+    // 13. v1.4.0 regression tests
+
+    // 13a. nextWindowCycle cycles overlaps first, then all windows when no overlap
+    let wcA = CGRect(x: 0, y: 0, width: 200, height: 200)
+    let wcB = CGRect(x: 50, y: 50, width: 200, height: 200)
+    let wcC = CGRect(x: 400, y: 400, width: 200, height: 200)
+    assertEqual(ScreenCaptureEngine.nextWindowCycle(at: CGPoint(x: 100, y: 100), in: [wcA, wcB, wcC], current: wcA), wcB, "nextWindowCycle cycles overlapping windows forward")
+    assertEqual(ScreenCaptureEngine.nextWindowCycle(at: CGPoint(x: 100, y: 100), in: [wcA, wcB, wcC], current: wcA, reverse: true), wcB, "nextWindowCycle cycles overlapping windows reverse")
+    assertEqual(ScreenCaptureEngine.nextWindowCycle(at: CGPoint(x: 500, y: 500), in: [wcA, wcB, wcC], current: wcC), wcA, "nextWindowCycle cycles all screen windows when cursor has no overlap")
+
+    // 13b. PIIDetector detects phone, email, ID card, API key, IPv4, ignores normal prose
+    let piiSample = "联系 13812345678 或 alice@example.com，证件 110105199003072315，密钥 sk-abc1234567890XYZ99，主机 192.168.1.10"
+    let piiMatches = PIIDetector.detectMatches(in: piiSample)
+    let piiCats = Set(piiMatches.map(\.category))
+    assertTrue(piiCats.contains(.phone), "PIIDetector detects phone")
+    assertTrue(piiCats.contains(.email), "PIIDetector detects email")
+    assertTrue(piiCats.contains(.idCard), "PIIDetector detects ID card")
+    assertTrue(piiCats.contains(.apiKey), "PIIDetector detects API key")
+    assertTrue(piiCats.contains(.ipv4), "PIIDetector detects IPv4")
+    assertTrue(PIIDetector.detectMatches(in: "普通报价单 2026年12月24日 金额 12000 元").isEmpty, "PIIDetector ignores normal prose")
+
+    // 13c. QuickAccessStackModel retains up to 5 newest entries cleanly
+    var qaStack = QuickAccessStackModel()
+    let e1 = QuickAccessEntry(image: sampleImg)
+    let e2 = QuickAccessEntry(image: ocrImg)
+    let e3 = QuickAccessEntry(image: sampleImg)
+    let e4 = QuickAccessEntry(image: ocrImg)
+    let e5 = QuickAccessEntry(image: sampleImg)
+    let e6 = QuickAccessEntry(image: ocrImg)
+    qaStack.push(e1, maxItems: 5)
+    qaStack.push(e2, maxItems: 5)
+    qaStack.push(e3, maxItems: 5)
+    qaStack.push(e4, maxItems: 5)
+    qaStack.push(e5, maxItems: 5)
+    assertEqual(qaStack.entries.count, 5, "QuickAccessStackModel holds 5 recent items")
+    assertEqual(qaStack.entries.first?.id, e5.id, "QuickAccessStackModel newest is index 0")
+    qaStack.push(e6, maxItems: 5)
+    assertEqual(qaStack.entries.count, 5, "QuickAccessStackModel evicts oldest beyond cap of 5")
+    assertTrue(!qaStack.entries.contains(where: { $0.id == e1.id }), "QuickAccessStackModel evicted e1")
+    qaStack.trim(maxItems: 2)
+    assertEqual(qaStack.entries.count, 2, "QuickAccessStackModel trims down to 2 items")
+    qaStack.remove(id: e6.id)
+    assertEqual(qaStack.entries.count, 1, "QuickAccessStackModel removes single entry")
+    qaStack.clearAll()
+    assertEqual(qaStack.entries.count, 0, "QuickAccessStackModel clears all")
+
+    // 13d. Loupe annotation tool & PixelRulerEngine
+    let loupeItem = AnnotationItem(tool: .loupe, startPoint: CGPoint(x: 20, y: 20), endPoint: CGPoint(x: 100, y: 100), lineWidth: 3)
+    assertEqual(loupeItem.selectionHandles().count, 4, "Loupe exposes 4 corner handles")
+    let loupeOut = try AnnotationRenderer.renderFinalImageStrict(baseImage: sampleImg, annotations: [loupeItem], logicalSize: CGSize(width: sampleImg.width, height: sampleImg.height))
+    assertTrue(loupeOut.width == sampleImg.width && loupeOut.height == sampleImg.height, "Loupe strict export succeeds")
+
+    let rulerCtx = CGContext(data: nil, width: 120, height: 100, bitsPerComponent: 8, bytesPerRow: 0, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    rulerCtx.setFillColor(NSColor.black.cgColor)
+    rulerCtx.fill(CGRect(x: 0, y: 0, width: 120, height: 100))
+    rulerCtx.setFillColor(NSColor.white.cgColor)
+    rulerCtx.fill(CGRect(x: 20, y: 30, width: 60, height: 40)) // top-left y=30..69
+    let rulerImg = rulerCtx.makeImage()!
+    let measured = PixelRulerEngine.measureDistances(in: rulerImg, atX: 50, atY: 50)
+    assertEqual(measured.horizontalSpan, 60, "PixelRulerEngine measures exact horizontal box width")
+    assertEqual(measured.verticalSpan, 40, "PixelRulerEngine measures exact vertical box height")
+
+    // 13e. ImageConverterService.compress creates smaller compressed file without modifying source
+    let rw = 640, rh = 480
+    var noisy = [UInt8](repeating: 255, count: rw * rh * 4)
+    var seed: UInt64 = 0x1234_5678_9ABC_DEF0
+    for i in stride(from: 0, to: noisy.count, by: 4) {
+        seed = seed &* 6364136223846793005 &+ 1442695040888963407
+        let v = UInt8((seed >> 32) & 0xFF)
+        let smooth = UInt8(((i / 4) % rw) * 255 / rw)
+        noisy[i] = smooth &+ (v / 3)
+        noisy[i + 1] = UInt8(((i / 4) / rw) * 255 / rh) &+ (v / 4)
+        noisy[i + 2] = v
+        noisy[i + 3] = 255
+    }
+    let bigPNG = tmpDir.appendingPathComponent("big_sample.png")
+    let noisyImg = CGContext(data: &noisy, width: rw, height: rh, bitsPerComponent: 8, bytesPerRow: rw * 4, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!.makeImage()!
+    try ScreenCaptureEngine.writeImage(noisyImg, to: bigPNG, format: .png)
+    let compRes = try ImageConverterService.compress(sourceURL: bigPNG, preset: .balanced)
+    assertTrue(fm.fileExists(atPath: compRes.outputURL.path) && compRes.compressedBytes > 0, "ImageConverterService.compress outputs file")
+    assertTrue(compRes.compressedBytes < compRes.originalBytes, "ImageConverterService.compress reduces file size (\(compRes.originalBytes) -> \(compRes.compressedBytes))")
+
+    // 13f. FileInfoService inspects size, MD5, SHA-256, and PNG dimensions
+    let infoReport = await FileInfoService.inspect(url: bigPNG)
+    assertEqual(infoReport.md5.count, 32, "FileInfoService returns 32-char MD5")
+    assertEqual(infoReport.sha256.count, 64, "FileInfoService returns 64-char SHA-256")
+    assertEqual(infoReport.imageWidth, rw, "FileInfoService reads PNG width")
+    assertEqual(infoReport.imageHeight, rh, "FileInfoService reads PNG height")
+
+    // 13g. BatchRenameEngine plan/conflict/execute/undo + CustomScriptRunner escaping
+    let renDir = tmpDir.appendingPathComponent("batch_rename")
+    try fm.createDirectory(at: renDir, withIntermediateDirectories: true)
+    let fA = renDir.appendingPathComponent("alpha.txt")
+    let fB = renDir.appendingPathComponent("beta.txt")
+    try Data("A".utf8).write(to: fA)
+    try Data("B".utf8).write(to: fB)
+    let seqPlan = BatchRenameEngine.buildPlan(urls: [fA, fB], options: BatchRenameOptions(mode: .sequential, baseName: "doc", startNumber: 1, zeroPadding: 2))
+    assertEqual(seqPlan.map(\.newName), ["doc_01.txt", "doc_02.txt"], "BatchRenameEngine sequential plan")
+    assertTrue(seqPlan.allSatisfy { $0.conflictReason == nil }, "BatchRenameEngine sequential plan has no conflicts")
+    let conflictPlan = BatchRenameEngine.buildPlan(urls: [fA, fB], options: BatchRenameOptions(mode: .replace, findText: "alpha", replaceText: "beta"))
+    assertTrue(conflictPlan.contains { $0.conflictReason != nil }, "BatchRenameEngine detects duplicate target conflict")
+    let execRes = BatchRenameEngine.execute(plan: seqPlan)
+    assertEqual(execRes.appliedPairs.count, 2, "BatchRenameEngine executes 2 renames")
+    assertTrue(fm.fileExists(atPath: renDir.appendingPathComponent("doc_01.txt").path), "Renamed file exists")
+    let undoneCount = BatchRenameEngine.undo(pairs: execRes.appliedPairs)
+    assertEqual(undoneCount, 2, "BatchRenameEngine undo restores 2 files")
+    assertTrue(fm.fileExists(atPath: fA.path) && fm.fileExists(atPath: fB.path), "Original filenames restored")
+
+    let escapedCmd = CustomScriptRunner.renderCommand(
+        template: "ls {dir} && echo {paths}",
+        directory: "/tmp/my dir",
+        selectedPaths: ["/tmp/it's a file.txt"]
+    )
+    assertEqual(escapedCmd, "ls '/tmp/my dir' && echo '/tmp/it'\\''s a file.txt'", "CustomScriptRunner escapes POSIX single quotes safely")
+
+    // 14. v1.4.1 regression tests
+
+    // 14a. Template ordering (pin to top & move up/down)
+    var fCfg = FinderMenuConfig()
+    fCfg.pinTemplateToTop(id: "tpl-docx")
+    assertEqual(fCfg.newFileTemplates.first?.id, "tpl-docx", "pinTemplateToTop pins Word template to index 0")
+    fCfg.moveTemplate(id: "tpl-docx", direction: 1)
+    assertEqual(fCfg.newFileTemplates[1].id, "tpl-docx", "moveTemplate down swaps with index 1")
+    fCfg.pinTemplateToTop(id: "tpl-pdf")
+    assertEqual(fCfg.newFileTemplates.first?.id, "tpl-pdf", "Default templates include PDF and pin to top works")
+
+    // 14b. Blank PDF, Images -> PDF, and PDF -> Images roundtrip
+    let blankPDFURL = tmpDir.appendingPathComponent("blank.pdf")
+    try ImageConverterService.writeBlankPDF(to: blankPDFURL)
+    assertEqual(PDFDocument(url: blankPDFURL)?.pageCount, 1, "writeBlankPDF creates valid 1-page PDF")
+    let singlePageImgRes = try ImageConverterService.pdfToImages(sourceURL: blankPDFURL, format: .jpg)
+    assertTrue(singlePageImgRes.pageCount == 1 && fm.fileExists(atPath: singlePageImgRes.outputLocation.path), "1-page PDF exports single JPG")
+
+    let mergedPDFURL = try ImageConverterService.imagesToPDF(sourceURLs: [srcPNG, bigPNG])
+    assertEqual(PDFDocument(url: mergedPDFURL)?.pageCount, 2, "imagesToPDF merges 2 images into 2-page PDF")
+    let multiPageImgRes = try ImageConverterService.pdfToImages(sourceURL: mergedPDFURL, format: .png)
+    let exportedPages = (try? fm.contentsOfDirectory(atPath: multiPageImgRes.outputLocation.path))?.filter { $0.hasSuffix(".png") } ?? []
+    assertEqual(exportedPages.count, 2, "2-page PDF exports 2 PNG files into pages folder")
+
+    // 14c. One-click ZIP archive (single file & multiple files)
+    let singleZip = try ImageConverterService.compressToZip(sourceURLs: [srcPNG])
+    assertTrue(singleZip.byteSize > 0 && fm.fileExists(atPath: singleZip.outputURL.path), "compressToZip creates single-file zip")
+    let multiZip = try ImageConverterService.compressToZip(sourceURLs: [fA, fB])
+    assertTrue(multiZip.byteSize > 0 && fm.fileExists(atPath: multiZip.outputURL.path), "compressToZip creates multi-file zip")
+
+    // 14d. Static guard: FinderSyncPrincipal.swift must NOT contain .separator() (macOS 15 blank row bug)
+    let finderSyncSrcURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        .appendingPathComponent("Sources/FinderSyncExtension/FinderSyncPrincipal.swift")
+    if let finderSyncSrc = try? String(contentsOf: finderSyncSrcURL, encoding: .utf8) {
+        assertTrue(!finderSyncSrc.contains(".separator()"), "FinderSyncPrincipal contains zero .separator() calls")
+    }
+
+    print("\n🎉 All RightClickPro v1.4.1 core & regression tests PASSED!")
 }
 
 @main

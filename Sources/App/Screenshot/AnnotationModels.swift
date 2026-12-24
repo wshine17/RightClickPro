@@ -18,6 +18,7 @@ public enum AnnotationTool: String, CaseIterable, Identifiable, Sendable {
     case mosaic
     case blur
     case solidRedact
+    case loupe
 
     public var id: String { rawValue }
 
@@ -36,6 +37,7 @@ public enum AnnotationTool: String, CaseIterable, Identifiable, Sendable {
         case .mosaic: return "马赛克"
         case .blur: return "模糊"
         case .solidRedact: return "纯色遮挡"
+        case .loupe: return "放大镜"
         }
     }
 
@@ -54,6 +56,7 @@ public enum AnnotationTool: String, CaseIterable, Identifiable, Sendable {
         case .mosaic: return "checkerboard.rectangle"
         case .blur: return "aqi.medium"
         case .solidRedact: return "rectangle.fill"
+        case .loupe: return "plus.magnifyingglass"
         }
     }
 
@@ -126,7 +129,7 @@ public enum AnnotationGeometry {
         let dx = end.x - start.x
         let dy = end.y - start.y
         switch tool {
-        case .rectangle, .dashedRectangle, .ellipse, .mosaic, .blur, .solidRedact:
+        case .rectangle, .dashedRectangle, .ellipse, .mosaic, .blur, .solidRedact, .loupe:
             let side = max(abs(dx), abs(dy))
             return CGPoint(
                 x: start.x + (dx >= 0 ? side : -side),
@@ -248,7 +251,7 @@ public struct AnnotationItem: Identifiable, Equatable, Sendable {
         switch tool {
         case .line, .arrow:
             return [(.lineStart, startPoint), (.lineEnd, endPoint)]
-        case .rectangle, .dashedRectangle, .ellipse, .mosaic, .blur, .solidRedact:
+        case .rectangle, .dashedRectangle, .ellipse, .mosaic, .blur, .solidRedact, .loupe:
             let rect = boundingRect.insetBy(dx: -4, dy: -4)
             return [
                 (.topLeft, CGPoint(x: rect.minX, y: rect.minY)),
@@ -595,6 +598,50 @@ public enum AnnotationRenderer {
             let opaqueColor = AnnotationPalette.cgColor(hex: item.colorHex, alpha: 1.0)
             ctx.setFillColor(opaqueColor)
             ctx.fill(rect)
+
+        case .loupe:
+            let lensRect = item.boundingRect.intersection(CGRect(origin: .zero, size: canvasSize))
+            guard lensRect.width >= 8, lensRect.height >= 8 else { break }
+            let circlePath = CGPath(ellipseIn: lensRect, transform: nil)
+            ctx.saveGState()
+            ctx.addPath(circlePath)
+            ctx.clip()
+
+            if let baseImage = baseImage {
+                let scaleX = CGFloat(baseImage.width) / max(1, canvasSize.width)
+                let scaleY = CGFloat(baseImage.height) / max(1, canvasSize.height)
+                // Crop center 50% of the lens region for a crisp 2x magnification.
+                let zoomFactor: CGFloat = 2.0
+                let srcW = lensRect.width / zoomFactor
+                let srcH = lensRect.height / zoomFactor
+                let srcTopLeft = CGRect(
+                    x: (lensRect.midX - srcW / 2) * scaleX,
+                    y: (lensRect.midY - srcH / 2) * scaleY,
+                    width: srcW * scaleX,
+                    height: srcH * scaleY
+                ).integral.intersection(CGRect(x: 0, y: 0, width: baseImage.width, height: baseImage.height))
+                if srcTopLeft.width >= 1, srcTopLeft.height >= 1, let patch = baseImage.cropping(to: srcTopLeft) {
+                    ctx.translateBy(x: 0, y: lensRect.minY + lensRect.maxY)
+                    ctx.scaleBy(x: 1, y: -1)
+                    ctx.interpolationQuality = .high
+                    ctx.draw(patch, in: lensRect)
+                }
+            } else {
+                ctx.setFillColor(NSColor(white: 0.2, alpha: 0.5).cgColor)
+                ctx.fill(lensRect)
+            }
+            ctx.restoreGState()
+
+            ctx.saveGState()
+            ctx.setStrokeColor(AnnotationPalette.cgColor(hex: item.colorHex, alpha: 1.0))
+            ctx.setLineWidth(max(2.5, item.lineWidth))
+            ctx.addPath(circlePath)
+            ctx.strokePath()
+            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.75).cgColor)
+            ctx.setLineWidth(1.0)
+            ctx.addPath(CGPath(ellipseIn: lensRect.insetBy(dx: 2, dy: 2), transform: nil))
+            ctx.strokePath()
+            ctx.restoreGState()
         }
     }
 
@@ -798,5 +845,94 @@ public enum AnnotationRenderer {
             throw AnnotationRenderError.imageExportFailed
         }
         return output
+    }
+}
+
+// MARK: - Live Pixel Edge Ruler (Pure, Testable)
+
+public struct PixelRulerMeasurement: Equatable, Sendable {
+    public let left: Int
+    public let right: Int
+    public let up: Int
+    public let down: Int
+
+    public var horizontalSpan: Int { left + right + 1 }
+    public var verticalSpan: Int { up + down + 1 }
+}
+
+public enum PixelRulerEngine {
+    /// Scans outward from `(atX, atY)` (top-left pixel coordinates) until RGB difference exceeds `tolerance`.
+    public static func measureDistances(
+        in image: CGImage,
+        atX: Int,
+        atY: Int,
+        tolerance: Int = 18
+    ) -> PixelRulerMeasurement {
+        let w = image.width
+        let h = image.height
+        guard w > 1, h > 1, atX >= 0, atX < w, atY >= 0, atY < h else {
+            return PixelRulerMeasurement(left: 0, right: 0, up: 0, down: 0)
+        }
+
+        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+
+        var rowBuf = [UInt8](repeating: 0, count: w * 4)
+        var colBuf = [UInt8](repeating: 0, count: h * 4)
+
+        let rowCrop = CGRect(x: 0, y: atY, width: w, height: 1)
+        let colCrop = CGRect(x: atX, y: 0, width: 1, height: h)
+
+        if let rowImg = image.cropping(to: rowCrop),
+           let rowCtx = CGContext(data: &rowBuf, width: w, height: 1, bitsPerComponent: 8, bytesPerRow: w * 4, space: cs, bitmapInfo: bitmapInfo) {
+            rowCtx.draw(rowImg, in: CGRect(x: 0, y: 0, width: w, height: 1))
+        } else {
+            return PixelRulerMeasurement(left: 0, right: 0, up: 0, down: 0)
+        }
+
+        if let colImg = image.cropping(to: colCrop),
+           let colCtx = CGContext(data: &colBuf, width: 1, height: h, bitsPerComponent: 8, bytesPerRow: 4, space: cs, bitmapInfo: bitmapInfo) {
+            colCtx.draw(colImg, in: CGRect(x: 0, y: 0, width: 1, height: h))
+        } else {
+            return PixelRulerMeasurement(left: 0, right: 0, up: 0, down: 0)
+        }
+
+        let cr = Int(rowBuf[atX * 4])
+        let cg = Int(rowBuf[atX * 4 + 1])
+        let cb = Int(rowBuf[atX * 4 + 2])
+
+        func matches(_ r: UInt8, _ g: UInt8, _ b: UInt8) -> Bool {
+            abs(Int(r) - cr) <= tolerance && abs(Int(g) - cg) <= tolerance && abs(Int(b) - cb) <= tolerance
+        }
+
+        var left = 0
+        if atX > 0 {
+            for x in stride(from: atX - 1, through: 0, by: -1) {
+                if !matches(rowBuf[x * 4], rowBuf[x * 4 + 1], rowBuf[x * 4 + 2]) { break }
+                left += 1
+            }
+        }
+        var right = 0
+        if atX + 1 < w {
+            for x in (atX + 1)..<w {
+                if !matches(rowBuf[x * 4], rowBuf[x * 4 + 1], rowBuf[x * 4 + 2]) { break }
+                right += 1
+            }
+        }
+        var up = 0
+        if atY > 0 {
+            for y in stride(from: atY - 1, through: 0, by: -1) {
+                if !matches(colBuf[y * 4], colBuf[y * 4 + 1], colBuf[y * 4 + 2]) { break }
+                up += 1
+            }
+        }
+        var down = 0
+        if atY + 1 < h {
+            for y in (atY + 1)..<h {
+                if !matches(colBuf[y * 4], colBuf[y * 4 + 1], colBuf[y * 4 + 2]) { break }
+                down += 1
+            }
+        }
+        return PixelRulerMeasurement(left: left, right: right, up: up, down: down)
     }
 }

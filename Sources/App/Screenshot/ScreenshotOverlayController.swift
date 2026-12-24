@@ -142,7 +142,7 @@ public final class ScreenshotOverlayController: @unchecked Sendable {
             do {
                 let primaryHeight = ScreenCaptureEngine.primaryScreenHeight()
                 let wantsWindows = self.session.mode != .fullScreenInstant
-                async let windowRects = wantsWindows ? ScreenCaptureEngine.visibleWindowRects(primaryHeight: primaryHeight) : []
+                async let windowInfos = wantsWindows ? ScreenCaptureEngine.visibleWindowInfos(primaryHeight: primaryHeight) : []
                 let displays = try await ScreenCaptureEngine.captureAllDisplays()
                 guard self.session.isCurrent(sessionID: sid) else { return }
 
@@ -153,7 +153,8 @@ public final class ScreenshotOverlayController: @unchecked Sendable {
                     return
                 }
 
-                self.presentOverlays(sessionID: sid, displays: displays, windowRects: await windowRects)
+                let resolvedInfos = await windowInfos
+                self.presentOverlays(sessionID: sid, displays: displays, windowRects: resolvedInfos.map(\.appKitRect), windowInfos: resolvedInfos)
             } catch {
                 guard self.session.isCurrent(sessionID: sid) else { return }
                 self.endCaptureSession(sessionID: sid)
@@ -179,7 +180,7 @@ public final class ScreenshotOverlayController: @unchecked Sendable {
         ScreenshotDeliveryService.shared.deliver(image: display.image, intent: intent)
     }
 
-    private func presentOverlays(sessionID sid: UInt64, displays: [CapturedDisplay], windowRects: [CGRect]) {
+    private func presentOverlays(sessionID sid: UInt64, displays: [CapturedDisplay], windowRects: [CGRect], windowInfos: [CapturedWindowInfo] = []) {
         guard session.isCurrent(sessionID: sid) else { return }
         clearOverlayWindows()
 
@@ -192,6 +193,7 @@ public final class ScreenshotOverlayController: @unchecked Sendable {
                 sessionID: sid,
                 display: display,
                 windowRects: windowRects,
+                windowInfos: windowInfos,
                 lastSelectionGlobalRect: lastSelectionGlobalRect,
                 saveDirectory: saveDir,
                 mode: mode,
@@ -286,6 +288,7 @@ final class OverlayWindow: NSWindow {
         sessionID: UInt64,
         display: CapturedDisplay,
         windowRects: [CGRect],
+        windowInfos: [CapturedWindowInfo] = [],
         lastSelectionGlobalRect: CGRect?,
         saveDirectory: URL?,
         mode: ScreenshotCompletionMode,
@@ -297,6 +300,7 @@ final class OverlayWindow: NSWindow {
             sessionID: sessionID,
             display: display,
             windowRects: windowRects,
+            windowInfos: windowInfos,
             lastSelectionGlobalRect: lastSelectionGlobalRect,
             saveDirectory: saveDirectory,
             mode: mode,
@@ -335,6 +339,13 @@ final class OverlayWindow: NSWindow {
         makeFirstResponder(overlayView)
     }
 
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown && event.keyCode == 48 && !overlayView.isEditingTextInput && overlayView.handleTabKey(reverse: event.modifierFlags.contains(.shift)) {
+            return
+        }
+        super.sendEvent(event)
+    }
+
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
 }
@@ -359,6 +370,7 @@ private final class OverlayCanvasView: NSView {
     private let sessionID: UInt64
     private let display: CapturedDisplay
     private let windowRects: [CGRect]
+    private let windowInfos: [CapturedWindowInfo]
     private let lastSelectionGlobalRect: CGRect?
     private let saveDirectory: URL?
     private let mode: ScreenshotCompletionMode
@@ -381,8 +393,19 @@ private final class OverlayCanvasView: NSView {
     private let showMagnifier: Bool
 
     private var hoveredWindowLocalRect: CGRect?
+    private var hoveredWindowInfo: CapturedWindowInfo?
+    private var selectedWindowInfo: CapturedWindowInfo?
+    private var selectedWindowImage: CGImage?
+    private var windowImageCache: [CGWindowID: CGImage] = [:]
+    private var loadingWindowIDs: Set<CGWindowID> = []
+    private var isTabPenetrating: Bool = false
+    private var isRulerMode: Bool = false
     private var cycledWindow: CGRect?
     private var selectionRect: CGRect?
+
+    var isEditingTextInput: Bool {
+        inlineTextField != nil || dimensionEditorView != nil
+    }
     private var scrollHint: String?
     private var aspectPreset: AspectRatioPreset = .free
     private var mouseLocation: CGPoint = .zero
@@ -410,6 +433,7 @@ private final class OverlayCanvasView: NSView {
         sessionID: UInt64,
         display: CapturedDisplay,
         windowRects: [CGRect],
+        windowInfos: [CapturedWindowInfo] = [],
         lastSelectionGlobalRect: CGRect?,
         saveDirectory: URL?,
         mode: ScreenshotCompletionMode,
@@ -420,6 +444,7 @@ private final class OverlayCanvasView: NSView {
         self.sessionID = sessionID
         self.display = display
         self.windowRects = ScreenCaptureEngine.localWindowRects(windowRects, screen: display.screenFrame)
+        self.windowInfos = ScreenCaptureEngine.localWindowInfos(windowInfos, screen: display.screenFrame)
         self.lastSelectionGlobalRect = lastSelectionGlobalRect
         self.saveDirectory = saveDirectory
         self.mode = mode
@@ -471,9 +496,14 @@ private final class OverlayCanvasView: NSView {
             ctx.fillPath(using: .evenOdd)
             ctx.restoreGState()
 
-            let requiresBase = document.items.contains { $0.tool == .mosaic || $0.tool == .blur }
-                || activeDraftItem?.tool == .mosaic || activeDraftItem?.tool == .blur
+            let requiresBase = document.items.contains { $0.tool == .mosaic || $0.tool == .blur || $0.tool == .loupe }
+                || activeDraftItem?.tool == .mosaic || activeDraftItem?.tool == .blur || activeDraftItem?.tool == .loupe
             let croppedBase = requiresBase ? cropBaseImage(for: sel) : nil
+            if let winImg = selectedWindowImage {
+                ctx.saveGState()
+                ctx.draw(winImg, in: sel)
+                ctx.restoreGState()
+            }
             ctx.saveGState()
             ctx.clip(to: sel)
             ctx.translateBy(x: sel.minX, y: sel.maxY)
@@ -510,16 +540,26 @@ private final class OverlayCanvasView: NSView {
             ctx.restoreGState()
 
             if let winRect = hoveredWindowLocalRect {
-
+                if isTabPenetrating,
+                   let wid = hoveredWindowInfo?.windowID,
+                   let previewImg = windowImageCache[wid] {
+                    ctx.saveGState()
+                    ctx.draw(previewImg, in: winRect)
+                    ctx.restoreGState()
+                }
                 ctx.saveGState()
-                ctx.setStrokeColor(NSColor.systemBlue.cgColor)
+                ctx.setStrokeColor(isTabPenetrating ? NSColor.systemCyan.cgColor : NSColor.systemBlue.cgColor)
                 ctx.setLineWidth(2.5)
                 ctx.stroke(winRect.insetBy(dx: 1, dy: 1))
                 ctx.restoreGState()
                 drawDimensionPill(for: winRect, in: ctx, showHint: false)
             }
 
-            if showMagnifier && bounds.contains(mouseLocation) {
+            if isRulerMode && bounds.contains(mouseLocation) {
+                drawPixelRuler(at: mouseLocation, in: ctx)
+            }
+
+            if showMagnifier && !isRulerMode && bounds.contains(mouseLocation) {
                 drawMagnifierHUD(at: mouseLocation, in: ctx)
             }
 
@@ -550,7 +590,14 @@ private final class OverlayCanvasView: NSView {
         let pxW = Int((rect.width * display.scale).rounded())
         let pxH = Int((rect.height * display.scale).rounded())
         let ratioTag = (aspectPreset == .free) ? "" : " · \(aspectPreset.rawValue)"
-        let hintTag = showHint ? "  " + (scrollHint ?? "双击完成 · S 长截图 · 方向键微调") : ""
+        let hintTag: String
+        if showHint {
+            hintTag = "  " + (scrollHint ?? "双击完成 · S 长截图 · 方向键微调")
+        } else if isTabPenetrating, let info = hoveredWindowInfo, !info.appName.isEmpty {
+            hintTag = "  \(info.appName) · 穿透预览"
+        } else {
+            hintTag = ""
+        }
         let label = "\(pxW) × \(pxH)\(ratioTag)\(hintTag)"
         let attrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium),
@@ -793,6 +840,8 @@ private final class OverlayCanvasView: NSView {
 
         case .movingSelection(let offset):
             guard let sel = selectionRect else { break }
+            selectedWindowInfo = nil
+            selectedWindowImage = nil
             var newOrigin = CGPoint(x: pt.x - offset.x, y: pt.y - offset.y)
             newOrigin.x = max(0, min(bounds.width - sel.width, newOrigin.x))
             newOrigin.y = max(0, min(bounds.height - sel.height, newOrigin.y))
@@ -801,6 +850,8 @@ private final class OverlayCanvasView: NSView {
             needsDisplay = true
 
         case .resizing(let handle, let orig):
+            selectedWindowInfo = nil
+            selectedWindowImage = nil
             selectionRect = resizedRect(from: orig, handle: handle, to: pt)
             positionToolbar()
             needsDisplay = true
@@ -850,7 +901,17 @@ private final class OverlayCanvasView: NSView {
             if dist < 4 {
                 updateHoveredWindow(at: pt)
                 selectionRect = hoveredWindowLocalRect
+                if let info = hoveredWindowInfo {
+                    selectedWindowInfo = info
+                    if let cached = windowImageCache[info.windowID] {
+                        selectedWindowImage = cached
+                    } else if isTabPenetrating {
+                        fetchIndependentWindowPreview(for: info, selectOnComplete: true)
+                    }
+                }
             } else {
+                selectedWindowInfo = nil
+                selectedWindowImage = nil
                 selectionRect = dragRect(from: anchor, to: pt)
             }
             if let sel = selectionRect?.standardized, sel.width >= 6, sel.height >= 6 {
@@ -915,9 +976,7 @@ private final class OverlayCanvasView: NSView {
         }
 
         if event.keyCode == 48, selectionRect == nil {
-            cycledWindow = ScreenCaptureEngine.windowHit(at: mouseLocation, in: windowRects, skipping: hoveredWindowLocalRect)
-            hoveredWindowLocalRect = cycledWindow
-            needsDisplay = true
+            _ = handleTabKey(reverse: flags.contains(.shift))
             return
         }
 
@@ -957,6 +1016,8 @@ private final class OverlayCanvasView: NSView {
 
         // Arrow key pixel-precise selection nudge (1 native pixel, Shift = 10 pixels)
         if let sel = selectionRect?.standardized, [123, 124, 125, 126].contains(event.keyCode) {
+            selectedWindowInfo = nil
+            selectedWindowImage = nil
             let stepPx: CGFloat = flags.contains(.shift) ? 10.0 : 1.0
             let stepPt = stepPx / max(1.0, display.scale)
             var next = sel
@@ -1013,6 +1074,12 @@ private final class OverlayCanvasView: NSView {
 
         // Pre-selection quick keys
         if selectionRect == nil {
+            if chars == "m" && !event.isARepeat {
+                isRulerMode.toggle()
+                ToastHUD.show(isRulerMode ? "像素标尺已开启（移动鼠标测量间距，再按 M 关闭）" : "像素标尺已关闭", duration: 1.8)
+                needsDisplay = true
+                return
+            }
             let pxX = Int(max(0, min(CGFloat(display.image.width - 1), mouseLocation.x * display.scale)))
             let pxY = Int(max(0, min(CGFloat(display.image.height - 1), (bounds.height - mouseLocation.y) * display.scale)))
             if chars == "h", let rgb = ScreenCaptureEngine.samplePixelColor(in: display.image, pixelX: pxX, pixelY: pxY) {
@@ -1107,7 +1174,7 @@ private final class OverlayCanvasView: NSView {
         switch item.tool {
         case .freehand, .highlighter:
             return item.points.count >= 2
-        case .rectangle, .dashedRectangle, .ellipse, .mosaic, .blur, .solidRedact:
+        case .rectangle, .dashedRectangle, .ellipse, .mosaic, .blur, .solidRedact, .loupe:
             return item.boundingRect.width >= 3 && item.boundingRect.height >= 3
         case .line, .arrow:
             return hypot(item.endPoint.x - item.startPoint.x, item.endPoint.y - item.startPoint.y) >= 4
@@ -1181,13 +1248,94 @@ private final class OverlayCanvasView: NSView {
         CGPoint(x: pt.x - sel.minX, y: sel.maxY - pt.y)
     }
 
+    @discardableResult
+    func handleTabKey(reverse: Bool) -> Bool {
+        guard selectionRect == nil else { return false }
+        guard let next = ScreenCaptureEngine.nextWindowCycle(at: mouseLocation, in: windowRects, current: hoveredWindowLocalRect, reverse: reverse) else {
+            return false
+        }
+        cycledWindow = next
+        hoveredWindowLocalRect = next
+        hoveredWindowInfo = windowInfos.first(where: { $0.appKitRect == next })
+        isTabPenetrating = true
+        if let info = hoveredWindowInfo {
+            fetchIndependentWindowPreview(for: info, selectOnComplete: false)
+        }
+        needsDisplay = true
+        return true
+    }
+
+    private func fetchIndependentWindowPreview(for info: CapturedWindowInfo, selectOnComplete: Bool) {
+        if let cached = windowImageCache[info.windowID] {
+            if selectOnComplete && selectedWindowInfo?.windowID == info.windowID {
+                selectedWindowImage = cached
+                needsDisplay = true
+            }
+            return
+        }
+        guard !loadingWindowIDs.contains(info.windowID) else { return }
+        loadingWindowIDs.insert(info.windowID)
+        Task { @MainActor [weak self] in
+            defer { self?.loadingWindowIDs.remove(info.windowID) }
+            guard let img = try? await ScreenCaptureEngine.captureIndependentWindow(windowID: info.windowID, includeShadow: false),
+                  let self = self
+            else { return }
+            self.windowImageCache[info.windowID] = img
+            if selectOnComplete && self.selectedWindowInfo?.windowID == info.windowID {
+                self.selectedWindowImage = img
+            }
+            self.needsDisplay = true
+        }
+    }
+
+    private func drawPixelRuler(at pt: CGPoint, in ctx: CGContext) {
+        let pxX = Int(max(0, min(CGFloat(display.image.width - 1), pt.x * display.scale)))
+        let pxY = Int(max(0, min(CGFloat(display.image.height - 1), (bounds.height - pt.y) * display.scale)))
+        let m = PixelRulerEngine.measureDistances(in: display.image, atX: pxX, atY: pxY)
+        let leftPt = CGFloat(m.left) / max(1, display.scale)
+        let rightPt = CGFloat(m.right) / max(1, display.scale)
+        let upPt = CGFloat(m.up) / max(1, display.scale)
+        let downPt = CGFloat(m.down) / max(1, display.scale)
+
+        ctx.saveGState()
+        ctx.setStrokeColor(NSColor.systemCyan.cgColor)
+        ctx.setLineWidth(1.5)
+        // Horizontal span
+        ctx.move(to: CGPoint(x: pt.x - leftPt, y: pt.y))
+        ctx.addLine(to: CGPoint(x: pt.x + rightPt, y: pt.y))
+        // Vertical span
+        ctx.move(to: CGPoint(x: pt.x, y: pt.y - downPt))
+        ctx.addLine(to: CGPoint(x: pt.x, y: pt.y + upPt))
+        ctx.strokePath()
+
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold),
+            .foregroundColor: NSColor.white,
+        ]
+        let label = "W \(m.horizontalSpan)px · H \(m.verticalSpan)px"
+        let sz = (label as NSString).size(withAttributes: attrs)
+        let lx = min(bounds.maxX - sz.width - 18, pt.x + 14)
+        let ly = min(bounds.maxY - sz.height - 12, pt.y + 14)
+        let bg = CGRect(x: lx, y: ly, width: sz.width + 12, height: sz.height + 6)
+        ctx.addPath(CGPath(roundedRect: bg, cornerWidth: 5, cornerHeight: 5, transform: nil))
+        ctx.setFillColor(NSColor.black.withAlphaComponent(0.82).cgColor)
+        ctx.fillPath()
+        (label as NSString).draw(at: NSPoint(x: bg.minX + 6, y: bg.minY + 3), withAttributes: attrs)
+        ctx.restoreGState()
+    }
+
     private func updateHoveredWindow(at pt: CGPoint) {
         if let chosen = cycledWindow, chosen.contains(pt) {
             hoveredWindowLocalRect = chosen
+            hoveredWindowInfo = windowInfos.first(where: { $0.appKitRect == chosen })
             return
         }
         cycledWindow = nil
+        isTabPenetrating = false
         hoveredWindowLocalRect = ScreenCaptureEngine.windowHit(at: pt, in: windowRects)
+        hoveredWindowInfo = hoveredWindowLocalRect.flatMap { rect in
+            windowInfos.first(where: { $0.appKitRect == rect })
+        }
     }
 
     private func handleRect(for handle: SelectionHandle, in sel: CGRect) -> CGRect {
@@ -1356,6 +1504,9 @@ private final class OverlayCanvasView: NSView {
     }
 
     private func cropBaseImage(for sel: CGRect) -> CGImage? {
+        if let winImg = selectedWindowImage {
+            return winImg
+        }
         let crop = CoordinateMath.appKitLocalToPixelCrop(
             sel,
             screenSize: bounds.size,
@@ -1418,6 +1569,28 @@ private final class OverlayCanvasView: NSView {
     }
 
     private func deliverAndFinish(intent: ScreenshotDeliveryIntent) {
+        if document.items.isEmpty,
+           let info = selectedWindowInfo,
+           let sel = selectionRect?.standardized,
+           AppConfigStore.load().screenshot.captureWindowWithShadow,
+           isTabPenetrating || selectedWindowImage != nil {
+            let globalRect = CGRect(
+                x: sel.minX + display.screenFrame.minX,
+                y: sel.minY + display.screenFrame.minY,
+                width: sel.width,
+                height: sel.height
+            )
+            let fallbackImg = selectedWindowImage
+            onFinish(globalRect)
+            Task { @MainActor in
+                if let shadowImg = try? await ScreenCaptureEngine.captureIndependentWindow(windowID: info.windowID, includeShadow: true) {
+                    ScreenshotDeliveryService.shared.deliver(image: shadowImg, intent: intent, near: globalRect)
+                } else if let fallbackImg = fallbackImg {
+                    ScreenshotDeliveryService.shared.deliver(image: fallbackImg, intent: intent, near: globalRect)
+                }
+            }
+            return
+        }
         guard let result = renderSelectedResultStrict() else { return }
         let img = result.image
         let globalRect = result.globalRect
@@ -1472,6 +1645,39 @@ extension OverlayCanvasView: ScreenshotToolbarDelegate {
 
     func toolbarDidRedo(_ toolbar: ScreenshotToolbarView) {
         if document.redo() { updateToolbarUndoRedo(); needsDisplay = true }
+    }
+
+    func toolbarDidTriggerAutoRedact(_ toolbar: ScreenshotToolbarView) {
+        guard let sel = selectionRect?.standardized, let base = cropBaseImage(for: sel) else { return }
+        ToastHUD.show("正在离线扫描敏感信息…", duration: 1.4)
+        Task {
+            do {
+                let hits = try await AutoRedactionService.detectRedactionRects(in: base, logicalSize: sel.size)
+                await MainActor.run {
+                    if hits.isEmpty {
+                        ToastHUD.show("未检测到手机号、邮箱、证件号或密钥", duration: 2.2)
+                        return
+                    }
+                    self.document.beginSnapshot()
+                    for (_, rect) in hits {
+                        self.document.push(AnnotationItem(
+                            tool: .mosaic,
+                            startPoint: rect.origin,
+                            endPoint: CGPoint(x: rect.maxX, y: rect.maxY),
+                            colorHex: self.activeColorHex,
+                            lineWidth: max(4.0, self.activeLineWidth)
+                        ))
+                    }
+                    self.updateToolbarUndoRedo()
+                    self.needsDisplay = true
+                    ToastHUD.show("已自动打码 \(hits.count) 处敏感信息（可单独调整或 ⌘Z 撤销）", duration: 2.5)
+                }
+            } catch {
+                await MainActor.run {
+                    ToastHUD.show("扫描失败：\(error.localizedDescription)", duration: 2.5)
+                }
+            }
+        }
     }
 
     func toolbarDidTriggerOCR(_ toolbar: ScreenshotToolbarView) {

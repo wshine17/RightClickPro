@@ -8,6 +8,13 @@ public enum IPCAction: String, Codable, Sendable {
     case annotateImage
     case ocrImage
     case convertImage
+    case compressImage
+    case imagesToPDF
+    case pdfToImages
+    case compressToZip
+    case inspectFileInfo
+    case batchRename
+    case runCustomScript
     case newFile
     case copyPath
     case copyName
@@ -27,7 +34,8 @@ public enum IPCAction: String, Codable, Sendable {
     public var isFileMutating: Bool {
         switch self {
         case .newFile, .cutFiles, .pasteFiles, .trashFiles, .deleteDirectly,
-             .convertImage, .hideSelected, .unhideSelected, .toggleHiddenFiles:
+             .convertImage, .compressImage, .imagesToPDF, .pdfToImages, .compressToZip,
+             .batchRename, .runCustomScript, .hideSelected, .unhideSelected, .toggleHiddenFiles:
             return true
         default:
             return false

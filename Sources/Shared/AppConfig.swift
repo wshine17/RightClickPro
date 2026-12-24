@@ -206,6 +206,20 @@ public enum RecordingResolution: String, Codable, CaseIterable, Identifiable, Se
     }
 }
 
+public enum QuickAccessCorner: String, Codable, CaseIterable, Identifiable, Sendable {
+    case bottomLeft = "bottomLeft"
+    case bottomRight = "bottomRight"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .bottomLeft: return "屏幕左下角"
+        case .bottomRight: return "屏幕右下角"
+        }
+    }
+}
+
 public enum OCRCompletionBehavior: String, Codable, CaseIterable, Identifiable, Sendable {
     case showWindow = "showWindow"
     case copyDirectly = "copyDirectly"
@@ -294,6 +308,12 @@ public struct ScreenshotConfig: Codable, Equatable, Sendable {
     // System UI
     public var hideMenuBarIcon: Bool
 
+    // v1.4.0 Quick-Access Corner Stack & Window Shadow
+    public var enableQuickAccessOverlay: Bool
+    public var quickAccessCorner: QuickAccessCorner
+    public var quickAccessMaxItems: Int
+    public var captureWindowWithShadow: Bool
+
     public init(
         saveMode: ScreenshotSaveMode = .copyOnly,
         copyWhenAutoSaving: Bool = true,
@@ -332,7 +352,11 @@ public struct ScreenshotConfig: Codable, Equatable, Sendable {
         lastAnnotationLineWidth: Double = 3.5,
         ocrBehavior: OCRCompletionBehavior = .showWindow,
         ocrFormatMode: OCRTextFormatMode = .preserveLayout,
-        hideMenuBarIcon: Bool = false
+        hideMenuBarIcon: Bool = false,
+        enableQuickAccessOverlay: Bool = true,
+        quickAccessCorner: QuickAccessCorner = .bottomRight,
+        quickAccessMaxItems: Int = 5,
+        captureWindowWithShadow: Bool = true
     ) {
         self.saveMode = saveMode
         self.copyWhenAutoSaving = copyWhenAutoSaving
@@ -372,6 +396,10 @@ public struct ScreenshotConfig: Codable, Equatable, Sendable {
         self.ocrBehavior = ocrBehavior
         self.ocrFormatMode = ocrFormatMode
         self.hideMenuBarIcon = hideMenuBarIcon
+        self.enableQuickAccessOverlay = enableQuickAccessOverlay
+        self.quickAccessCorner = quickAccessCorner
+        self.quickAccessMaxItems = max(1, min(5, quickAccessMaxItems))
+        self.captureWindowWithShadow = captureWindowWithShadow
     }
 
     public init(from decoder: Decoder) throws {
@@ -424,6 +452,10 @@ public struct ScreenshotConfig: Codable, Equatable, Sendable {
         self.ocrBehavior = try c.decodeIfPresent(OCRCompletionBehavior.self, forKey: .ocrBehavior) ?? .showWindow
         self.ocrFormatMode = try c.decodeIfPresent(OCRTextFormatMode.self, forKey: .ocrFormatMode) ?? .preserveLayout
         self.hideMenuBarIcon = try c.decodeIfPresent(Bool.self, forKey: .hideMenuBarIcon) ?? false
+        self.enableQuickAccessOverlay = try c.decodeIfPresent(Bool.self, forKey: .enableQuickAccessOverlay) ?? true
+        self.quickAccessCorner = try c.decodeIfPresent(QuickAccessCorner.self, forKey: .quickAccessCorner) ?? .bottomRight
+        self.quickAccessMaxItems = max(1, min(5, try c.decodeIfPresent(Int.self, forKey: .quickAccessMaxItems) ?? 5))
+        self.captureWindowWithShadow = try c.decodeIfPresent(Bool.self, forKey: .captureWindowWithShadow) ?? true
     }
 }
 
@@ -508,6 +540,20 @@ public struct OpenWithAppItem: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
+public struct CustomScriptActionItem: Codable, Equatable, Identifiable, Sendable {
+    public var id: String
+    public var displayName: String
+    public var command: String
+    public var enabled: Bool
+
+    public init(id: String = UUID().uuidString, displayName: String, command: String, enabled: Bool = true) {
+        self.id = id
+        self.displayName = displayName
+        self.command = command
+        self.enabled = enabled
+    }
+}
+
 public struct FinderMenuConfig: Codable, Equatable, Sendable {
     public var enableScreenshotActions: Bool
     public var enableNewFile: Bool
@@ -523,9 +569,15 @@ public struct FinderMenuConfig: Codable, Equatable, Sendable {
     public var enableImageTools: Bool
     public var enableHiddenFileToggle: Bool
     public var autoOpenAfterCreateFile: Bool
+    public var enableFileInfoInspector: Bool
+    public var enableBatchRename: Bool
+    public var enableCustomScripts: Bool
+    public var enablePDFTools: Bool
+    public var enableZipArchive: Bool
     public var commonPaths: [CommonPathItem]
     public var newFileTemplates: [FileTemplateItem]
     public var openWithApps: [OpenWithAppItem]
+    public var customScripts: [CustomScriptActionItem]
 
     public init(
         enableScreenshotActions: Bool = true,
@@ -540,9 +592,15 @@ public struct FinderMenuConfig: Codable, Equatable, Sendable {
         enableImageTools: Bool = true,
         enableHiddenFileToggle: Bool = true,
         autoOpenAfterCreateFile: Bool = false,
+        enableFileInfoInspector: Bool = true,
+        enableBatchRename: Bool = true,
+        enableCustomScripts: Bool = false,
+        enablePDFTools: Bool = true,
+        enableZipArchive: Bool = true,
         commonPaths: [CommonPathItem] = Self.defaultCommonPaths,
         newFileTemplates: [FileTemplateItem] = Self.defaultTemplates,
-        openWithApps: [OpenWithAppItem] = Self.defaultOpenWithApps
+        openWithApps: [OpenWithAppItem] = Self.defaultOpenWithApps,
+        customScripts: [CustomScriptActionItem] = []
     ) {
         self.enableScreenshotActions = enableScreenshotActions
         self.enableNewFile = enableNewFile
@@ -556,9 +614,15 @@ public struct FinderMenuConfig: Codable, Equatable, Sendable {
         self.enableImageTools = enableImageTools
         self.enableHiddenFileToggle = enableHiddenFileToggle
         self.autoOpenAfterCreateFile = autoOpenAfterCreateFile
+        self.enableFileInfoInspector = enableFileInfoInspector
+        self.enableBatchRename = enableBatchRename
+        self.enableCustomScripts = enableCustomScripts
+        self.enablePDFTools = enablePDFTools
+        self.enableZipArchive = enableZipArchive
         self.commonPaths = commonPaths
         self.newFileTemplates = newFileTemplates
         self.openWithApps = openWithApps
+        self.customScripts = customScripts
     }
 
     public init(from decoder: Decoder) throws {
@@ -576,9 +640,28 @@ public struct FinderMenuConfig: Codable, Equatable, Sendable {
         self.enableImageTools = try c.decodeIfPresent(Bool.self, forKey: .enableImageTools) ?? true
         self.enableHiddenFileToggle = try c.decodeIfPresent(Bool.self, forKey: .enableHiddenFileToggle) ?? true
         self.autoOpenAfterCreateFile = try c.decodeIfPresent(Bool.self, forKey: .autoOpenAfterCreateFile) ?? false
+        self.enableFileInfoInspector = try c.decodeIfPresent(Bool.self, forKey: .enableFileInfoInspector) ?? true
+        self.enableBatchRename = try c.decodeIfPresent(Bool.self, forKey: .enableBatchRename) ?? true
+        self.enableCustomScripts = try c.decodeIfPresent(Bool.self, forKey: .enableCustomScripts) ?? false
+        self.enablePDFTools = try c.decodeIfPresent(Bool.self, forKey: .enablePDFTools) ?? true
+        self.enableZipArchive = try c.decodeIfPresent(Bool.self, forKey: .enableZipArchive) ?? true
         self.commonPaths = try c.decodeIfPresent([CommonPathItem].self, forKey: .commonPaths) ?? Self.defaultCommonPaths
         self.newFileTemplates = try c.decodeIfPresent([FileTemplateItem].self, forKey: .newFileTemplates) ?? Self.defaultTemplates
         self.openWithApps = try c.decodeIfPresent([OpenWithAppItem].self, forKey: .openWithApps) ?? Self.defaultOpenWithApps
+        self.customScripts = try c.decodeIfPresent([CustomScriptActionItem].self, forKey: .customScripts) ?? []
+    }
+
+    public mutating func pinTemplateToTop(id: String) {
+        guard let idx = newFileTemplates.firstIndex(where: { $0.id == id }), idx > 0 else { return }
+        let item = newFileTemplates.remove(at: idx)
+        newFileTemplates.insert(item, at: 0)
+    }
+
+    public mutating func moveTemplate(id: String, direction: Int) {
+        guard let idx = newFileTemplates.firstIndex(where: { $0.id == id }) else { return }
+        let target = idx + (direction < 0 ? -1 : 1)
+        guard target >= 0 && target < newFileTemplates.count else { return }
+        newFileTemplates.swapAt(idx, target)
     }
 
     public static let defaultCommonPaths: [CommonPathItem] = [
@@ -595,6 +678,7 @@ public struct FinderMenuConfig: Codable, Equatable, Sendable {
         FileTemplateItem(id: "tpl-docx", displayName: "Word 文档 (.docx)", fileExtension: "docx"),
         FileTemplateItem(id: "tpl-xlsx", displayName: "Excel 表格 (.xlsx)", fileExtension: "xlsx"),
         FileTemplateItem(id: "tpl-pptx", displayName: "PowerPoint (.pptx)", fileExtension: "pptx"),
+        FileTemplateItem(id: "tpl-pdf", displayName: "PDF 文档 (.pdf)", fileExtension: "pdf"),
     ]
 
     public static let defaultOpenWithApps: [OpenWithAppItem] = {

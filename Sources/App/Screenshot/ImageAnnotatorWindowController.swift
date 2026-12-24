@@ -254,6 +254,29 @@ extension ImageAnnotatorWindowController: ScreenshotToolbarDelegate {
         canvas.redo()
     }
 
+    public func toolbarDidTriggerAutoRedact(_ toolbar: ScreenshotToolbarView) {
+        let img = baseImage
+        let size = CGSize(width: baseImage.width, height: baseImage.height)
+        ToastHUD.show("正在离线扫描敏感信息…", duration: 1.4)
+        Task {
+            do {
+                let hits = try await AutoRedactionService.detectRedactionRects(in: img, logicalSize: size)
+                await MainActor.run {
+                    if hits.isEmpty {
+                        ToastHUD.show("未检测到手机号、邮箱、证件号或密钥", duration: 2.2)
+                        return
+                    }
+                    self.canvas.applyAutoRedactions(hits.map(\.1))
+                    ToastHUD.show("已自动打码 \(hits.count) 处敏感信息（可单独调整或 ⌘Z 撤销）", duration: 2.5)
+                }
+            } catch {
+                await MainActor.run {
+                    ToastHUD.show("扫描失败：\(error.localizedDescription)", duration: 2.5)
+                }
+            }
+        }
+    }
+
     public func toolbarDidTriggerOCR(_ toolbar: ScreenshotToolbarView) {
         guard let img = renderOutputStrict() else { return }
         let title = sourceURL.map { "OCR — \($0.lastPathComponent)" } ?? "OCR 文字与二维码识别"
@@ -615,6 +638,24 @@ private final class StandaloneAnnotationCanvas: NSView {
             item.fontSize = max(18, item.lineWidth * 5)
         }
         document.replace(item)
+        onUndoRedoChange?(document.canUndo, document.canRedo)
+        needsDisplay = true
+    }
+
+    func applyAutoRedactions(_ rects: [CGRect]) {
+        guard !rects.isEmpty else { return }
+        document.beginSnapshot()
+        let strokeScale = max(1.0, CGFloat(baseImage.width) / 720.0)
+        for rect in rects {
+            let item = AnnotationItem(
+                tool: .mosaic,
+                startPoint: rect.origin,
+                endPoint: CGPoint(x: rect.maxX, y: rect.maxY),
+                colorHex: activeColorHex,
+                lineWidth: max(4.0, activeLineWidth) * strokeScale
+            )
+            document.push(item)
+        }
         onUndoRedoChange?(document.canUndo, document.canRedo)
         needsDisplay = true
     }

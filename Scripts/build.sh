@@ -53,13 +53,17 @@ APP_SOURCES=(
   "$ROOT/Sources/App/Screenshot/ScreenshotHistoryStore.swift"
   "$ROOT/Sources/App/Screenshot/ScreenshotDeliveryService.swift"
   "$ROOT/Sources/App/Screenshot/OCRService.swift"
+  "$ROOT/Sources/App/Screenshot/AutoRedactionService.swift"
   "$ROOT/Sources/App/Screenshot/PinWindowController.swift"
+  "$ROOT/Sources/App/Screenshot/QuickAccessOverlayController.swift"
   "$ROOT/Sources/App/Screenshot/ImageAnnotatorWindowController.swift"
   "$ROOT/Sources/App/Screenshot/ScreenshotOverlayController.swift"
   "$ROOT/Sources/App/Screenshot/ImageStitcher.swift"
   "$ROOT/Sources/App/Screenshot/ScrollingCaptureController.swift"
   "$ROOT/Sources/App/Screenshot/ScreenRecorderController.swift"
   "$ROOT/Sources/App/FinderActions/ImageConverterService.swift"
+  "$ROOT/Sources/App/FinderActions/FileInfoInspectorWindowController.swift"
+  "$ROOT/Sources/App/FinderActions/BatchRenameWindowController.swift"
   "$ROOT/Sources/App/FinderActions/FinderActionExecutor.swift"
   "$ROOT/Sources/App/FinderActions/QuickMenuPanelController.swift"
   "$ROOT/Sources/App/UI/MenuBarController.swift"
@@ -92,6 +96,7 @@ xcrun swiftc \
   -framework CoreImage \
   -framework CoreGraphics \
   -framework ImageIO \
+  -framework PDFKit \
   -framework Carbon \
   -framework ServiceManagement \
   -o "$STAGE_APP/Contents/MacOS/RightClickPro"

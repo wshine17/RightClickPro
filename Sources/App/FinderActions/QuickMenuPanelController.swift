@@ -76,6 +76,7 @@ public final class QuickMenuPanelController {
 
         let hasSelection = !selectedPaths.isEmpty
         let hasImages = selectedPaths.contains { ImageFileHelper.isImagePath($0) }
+        let hasPDFs = selectedPaths.contains { URL(fileURLWithPath: $0).pathExtension.lowercased() == "pdf" }
 
         if config.enableScreenshotActions {
             menu.addItem(makeItem("立即截屏（保存到当前目录）", symbol: "camera.viewfinder") {
@@ -109,12 +110,36 @@ public final class QuickMenuPanelController {
                     })
                 }
                 imgSub.addItem(.separator())
+                for (preset, label) in [("light", "压缩图片 · 轻度 (85%)"), ("balanced", "压缩图片 · 均衡 (70%)"), ("strong", "压缩图片 · 高压缩 (50%)")] {
+                    imgSub.addItem(makeItem(label) {
+                        self.runInternal(IPCPayload(action: .compressImage, targetDirectory: targetDirectory, selectedPaths: selectedPaths, argument: preset))
+                    })
+                }
+                if config.enablePDFTools {
+                    imgSub.addItem(.separator())
+                    imgSub.addItem(makeItem("合并 / 转为 PDF 文档") {
+                        self.runInternal(IPCPayload(action: .imagesToPDF, targetDirectory: targetDirectory, selectedPaths: selectedPaths))
+                    })
+                }
+                imgSub.addItem(.separator())
                 imgSub.addItem(makeItem("生成 macOS .icns 图标") {
                     self.runInternal(IPCPayload(action: .convertImage, targetDirectory: targetDirectory, selectedPaths: selectedPaths, argument: "icns"))
                 })
                 let imgItem = makeItem("图片工具", symbol: "photo.stack") {}
                 imgItem.submenu = imgSub
                 menu.addItem(imgItem)
+            }
+            if hasPDFs && config.enablePDFTools {
+                let pdfSub = NSMenu(title: "PDF 工具")
+                pdfSub.addItem(makeItem("PDF 转为 PNG 图片") {
+                    self.runInternal(IPCPayload(action: .pdfToImages, targetDirectory: targetDirectory, selectedPaths: selectedPaths, argument: "png"))
+                })
+                pdfSub.addItem(makeItem("PDF 转为 JPG 图片") {
+                    self.runInternal(IPCPayload(action: .pdfToImages, targetDirectory: targetDirectory, selectedPaths: selectedPaths, argument: "jpg"))
+                })
+                let pdfItem = makeItem("PDF 工具", symbol: "doc.text.image") {}
+                pdfItem.submenu = pdfSub
+                menu.addItem(pdfItem)
             }
             menu.addItem(.separator())
         }
@@ -166,6 +191,36 @@ public final class QuickMenuPanelController {
             menu.addItem(makeItem("永久删除…", symbol: "trash.slash") {
                 self.runInternal(IPCPayload(action: .deleteDirectly, targetDirectory: targetDirectory, selectedPaths: selectedPaths))
             })
+        }
+
+        if config.enableZipArchive && hasSelection {
+            menu.addItem(makeItem("一键压缩为 ZIP", symbol: "doc.zipper") {
+                self.runInternal(IPCPayload(action: .compressToZip, targetDirectory: targetDirectory, selectedPaths: selectedPaths))
+            })
+        }
+        if config.enableBatchRename && hasSelection {
+            menu.addItem(makeItem("批量重命名…", symbol: "pencil.line") {
+                self.runInternal(IPCPayload(action: .batchRename, targetDirectory: targetDirectory, selectedPaths: selectedPaths))
+            })
+        }
+        if config.enableFileInfoInspector {
+            menu.addItem(makeItem("查看文件信息 / 校验值", symbol: "info.circle") {
+                self.runInternal(IPCPayload(action: .inspectFileInfo, targetDirectory: targetDirectory, selectedPaths: selectedPaths))
+            })
+        }
+        if config.enableCustomScripts {
+            let scripts = config.customScripts.filter { $0.enabled }
+            if !scripts.isEmpty {
+                let scriptSub = NSMenu(title: "自定义脚本")
+                for s in scripts {
+                    scriptSub.addItem(makeItem(s.displayName, symbol: "terminal") {
+                        self.runInternal(IPCPayload(action: .runCustomScript, targetDirectory: targetDirectory, selectedPaths: selectedPaths, argument: s.id))
+                    })
+                }
+                let scriptItem = makeItem("自定义脚本", symbol: "applescript") {}
+                scriptItem.submenu = scriptSub
+                menu.addItem(scriptItem)
+            }
         }
 
         if config.enableOpenWithApps {

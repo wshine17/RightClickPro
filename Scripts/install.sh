@@ -11,8 +11,11 @@ if [ ! -d "$SRC_APP" ]; then
   bash "$ROOT/Scripts/build.sh"
 fi
 
-echo "==> 退出旧实例（如正在运行）"
+echo "==> 退出旧实例与旧访达扩展（如正在运行）"
+pluginkit -e ignore -i com.local.RightClickPro.FinderSync || true
+pkill -x RightClickProFinderSync 2>/dev/null || true
 pkill -x RightClickPro 2>/dev/null || true
+pluginkit -r "$SRC_APP/Contents/PlugIns/RightClickProFinderSync.appex" || true
 
 echo "==> 安装到 $DEST_APP"
 rm -rf "$DEST_APP"

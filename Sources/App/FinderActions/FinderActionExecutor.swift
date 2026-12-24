@@ -58,9 +58,33 @@ public final class FinderActionExecutor: @unchecked Sendable {
             if !isInternalCall && !config.enableScreenshotActions {
                 return .denied("截屏联动功能已在设置中禁用")
             }
-        case .convertImage:
+        case .convertImage, .compressImage:
             if !config.enableImageTools {
                 return .denied("图片工具已在设置中禁用")
+            }
+        case .imagesToPDF:
+            if !config.enableImageTools && !config.enablePDFTools {
+                return .denied("图片 / PDF 工具已在设置中禁用")
+            }
+        case .pdfToImages:
+            if !config.enablePDFTools {
+                return .denied("PDF 工具已在设置中禁用")
+            }
+        case .compressToZip:
+            if !config.enableZipArchive {
+                return .denied("一键压缩 ZIP 功能已在设置中禁用")
+            }
+        case .inspectFileInfo:
+            if !config.enableFileInfoInspector {
+                return .denied("文件信息查看功能已在设置中禁用")
+            }
+        case .batchRename:
+            if !config.enableBatchRename {
+                return .denied("批量重命名功能已在设置中禁用")
+            }
+        case .runCustomScript:
+            if !config.enableCustomScripts {
+                return .denied("自定义脚本功能已在设置中禁用")
             }
         case .newFile:
             if !config.enableNewFile {
@@ -202,6 +226,67 @@ public final class FinderActionExecutor: @unchecked Sendable {
             }
             convertImages(images, to: target)
 
+        case .compressImage:
+            let preset = payload.argument.flatMap { ImageCompressionPreset(rawValue: $0) } ?? .balanced
+            let images = selectedURLs.filter { ImageFileHelper.isImagePath($0.path) }
+            guard !images.isEmpty else {
+                ToastHUD.show("请先选择图片文件")
+                return
+            }
+            compressImages(images, preset: preset)
+
+        case .imagesToPDF:
+            let images = selectedURLs.filter { ImageFileHelper.isImagePath($0.path) }
+            guard !images.isEmpty else {
+                ToastHUD.show("请先选择图片文件")
+                return
+            }
+            convertImagesToPDF(images)
+
+        case .pdfToImages:
+            let format: ImageConvertTarget = (payload.argument == "jpg") ? .jpg : .png
+            let pdfs = selectedURLs.filter { $0.pathExtension.lowercased() == "pdf" }
+            guard !pdfs.isEmpty else {
+                ToastHUD.show("请先选择 PDF 文件")
+                return
+            }
+            convertPDFsToImages(pdfs, format: format)
+
+        case .compressToZip:
+            guard !selectedURLs.isEmpty else {
+                ToastHUD.show("请先选择要压缩的文件或文件夹")
+                return
+            }
+            archiveToZip(selectedURLs)
+
+        case .inspectFileInfo:
+            guard let first = selectedURLs.first ?? targetDir else {
+                ToastHUD.show("无法确定要查看的文件")
+                return
+            }
+            FileInfoInspectorWindowController.present(for: first)
+
+        case .batchRename:
+            BatchRenameWindowController.present(urls: selectedURLs)
+
+        case .runCustomScript:
+            guard let scriptID = payload.argument,
+                  let script = AppConfigStore.load().finder.customScripts.first(where: { $0.id == scriptID && $0.enabled })
+            else {
+                ToastHUD.show("未找到对应的已启用脚本")
+                return
+            }
+            ToastHUD.show("正在执行：\(script.displayName)…", duration: 1.5)
+            CustomScriptRunner.run(item: script, directory: targetDir?.path, selectedPaths: payload.selectedPaths) { status, output in
+                if status == 0 {
+                    let preview = output.isEmpty ? "执行成功" : String(output.prefix(60))
+                    ToastHUD.show("已完成：\(script.displayName) · \(preview)", duration: 2.8)
+                } else {
+                    let msg = output.isEmpty ? "退出码 \(status)" : String(output.prefix(80))
+                    ToastHUD.show("脚本失败（\(script.displayName)）：\(msg)", duration: 3.5)
+                }
+            }
+
         case .newFile:
             guard let dir = targetDir ?? selectedURLs.first?.deletingLastPathComponent() else {
                 ToastHUD.show("无法确定目标目录")
@@ -271,6 +356,97 @@ public final class FinderActionExecutor: @unchecked Sendable {
     }
 
     // MARK: - Batch Operations
+
+    private func convertImagesToPDF(_ urls: [URL]) {
+        fileQueue.async {
+            do {
+                let pdfURL = try ImageConverterService.imagesToPDF(sourceURLs: urls)
+                DispatchQueue.main.async {
+                    ToastHUD.show("已生成 PDF：\(pdfURL.lastPathComponent)")
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    ToastHUD.show("图片转 PDF 失败：\(error.localizedDescription)", duration: 3.0)
+                }
+            }
+        }
+    }
+
+    private func convertPDFsToImages(_ urls: [URL], format: ImageConvertTarget) {
+        fileQueue.async {
+            var totalPages = 0
+            var failures: [BatchOperationFailure] = []
+            for url in urls {
+                do {
+                    let res = try ImageConverterService.pdfToImages(sourceURL: url, format: format)
+                    totalPages += res.pageCount
+                } catch {
+                    failures.append(BatchOperationFailure(path: url.path, reason: error.localizedDescription))
+                }
+            }
+            DispatchQueue.main.async {
+                if failures.isEmpty {
+                    ToastHUD.show("已导出 \(totalPages) 页为 .\(format.fileExtension)")
+                } else {
+                    self.presentBatchResultAlert(
+                        title: "PDF 转图片完成（共 \(totalPages) 页 / 失败 \(failures.count) 份）",
+                        failures: failures,
+                        retryTitle: "重试失败项"
+                    ) {
+                        self.convertPDFsToImages(failures.map { URL(fileURLWithPath: $0.path) }, format: format)
+                    }
+                }
+            }
+        }
+    }
+
+    private func archiveToZip(_ urls: [URL]) {
+        ToastHUD.show("正在打包 ZIP…", duration: 1.5)
+        fileQueue.async {
+            do {
+                let res = try ImageConverterService.compressToZip(sourceURLs: urls)
+                let sizeText = ByteCountFormatter.string(fromByteCount: res.byteSize, countStyle: .file)
+                DispatchQueue.main.async {
+                    ToastHUD.show("已创建：\(res.outputURL.lastPathComponent)（\(sizeText)）", duration: 2.8)
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    ToastHUD.show("ZIP 压缩失败：\(error.localizedDescription)", duration: 3.0)
+                }
+            }
+        }
+    }
+
+    private func compressImages(_ urls: [URL], preset: ImageCompressionPreset) {
+        fileQueue.async {
+            var succeeded: [String] = []
+            var totalSaved: Int64 = 0
+            var failures: [BatchOperationFailure] = []
+            for url in urls {
+                do {
+                    let res = try ImageConverterService.compress(sourceURL: url, preset: preset)
+                    succeeded.append(url.path)
+                    totalSaved += max(0, res.originalBytes - res.compressedBytes)
+                } catch {
+                    failures.append(BatchOperationFailure(path: url.path, reason: error.localizedDescription))
+                }
+            }
+            DispatchQueue.main.async {
+                let savedText = ByteCountFormatter.string(fromByteCount: totalSaved, countStyle: .file)
+                if failures.isEmpty {
+                    ToastHUD.show("已压缩 \(succeeded.count) 张图片，节省 \(savedText)")
+                } else {
+                    self.presentBatchResultAlert(
+                        title: "图片压缩完成（成功 \(succeeded.count) / 失败 \(failures.count)）",
+                        failures: failures,
+                        retryTitle: "重试失败项"
+                    ) {
+                        self.compressImages(failures.map { URL(fileURLWithPath: $0.path) }, preset: preset)
+                    }
+                }
+            }
+        }
+    }
 
     private func convertImages(_ urls: [URL], to target: ImageConvertTarget) {
         fileQueue.async {
@@ -559,6 +735,8 @@ public final class FinderActionExecutor: @unchecked Sendable {
         if ext == "rtf" {
             let rtf = "{\\rtf1\\ansi\\ansicpg936\\cocoartf2761\n}"
             try Data(rtf.utf8).write(to: destination)
+        } else if ext == "pdf" {
+            try ImageConverterService.writeBlankPDF(to: destination)
         } else {
             try Data().write(to: destination)
         }

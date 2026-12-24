@@ -6,11 +6,16 @@ public protocol ScreenshotToolbarDelegate: AnyObject {
     func toolbar(_ toolbar: ScreenshotToolbarView, didSelectLineWidth width: CGFloat)
     func toolbarDidUndo(_ toolbar: ScreenshotToolbarView)
     func toolbarDidRedo(_ toolbar: ScreenshotToolbarView)
+    func toolbarDidTriggerAutoRedact(_ toolbar: ScreenshotToolbarView)
     func toolbarDidTriggerOCR(_ toolbar: ScreenshotToolbarView)
     func toolbarDidTriggerPin(_ toolbar: ScreenshotToolbarView)
     func toolbarDidTriggerSave(_ toolbar: ScreenshotToolbarView)
     func toolbarDidCancel(_ toolbar: ScreenshotToolbarView)
     func toolbarDidConfirm(_ toolbar: ScreenshotToolbarView)
+}
+
+public extension ScreenshotToolbarDelegate {
+    func toolbarDidTriggerAutoRedact(_ toolbar: ScreenshotToolbarView) {}
 }
 
 public final class ScreenshotToolbarView: NSVisualEffectView {
@@ -114,7 +119,7 @@ public final class ScreenshotToolbarView: NSVisualEffectView {
 
         let orderedTools: [AnnotationTool] = [
             .select, .rectangle, .dashedRectangle, .ellipse, .arrow, .line,
-            .freehand, .highlighter, .text, .stepNumber, .mosaic, .blur, .solidRedact
+            .freehand, .highlighter, .text, .stepNumber, .loupe, .mosaic, .blur, .solidRedact
         ]
         for tool in orderedTools {
             let btn = makeIconButton(symbol: tool.symbolName, tooltip: tool.displayName) { [weak self] in
@@ -164,6 +169,12 @@ public final class ScreenshotToolbarView: NSVisualEffectView {
         updateUndoRedo(canUndo: false, canRedo: false)
 
         mainRow.addArrangedSubview(makeDivider())
+
+        let autoRedactBtn = makeIconButton(symbol: "checkmark.shield", tooltip: "一键智能隐私打码（自动识别手机/邮箱/证件/密钥）") { [weak self] in
+            guard let self = self else { return }
+            self.delegate?.toolbarDidTriggerAutoRedact(self)
+        }
+        mainRow.addArrangedSubview(autoRedactBtn)
 
         let ocrBtn = makeIconButton(symbol: "text.viewfinder", tooltip: "识别文字 / 二维码 (OCR)") { [weak self] in
             guard let self = self else { return }

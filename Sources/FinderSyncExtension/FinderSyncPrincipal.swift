@@ -52,7 +52,9 @@ public class FinderSyncPrincipal: FIFinderSync {
 
         let hasSelection = !contextSelectedPaths.isEmpty
         let hasImageSelection = contextSelectedPaths.contains { ImageFileHelper.isImagePath($0) }
+        let hasPDFSelection = contextSelectedPaths.contains { URL(fileURLWithPath: $0).pathExtension.lowercased() == "pdf" }
 
+        // NOTE: Do NOT add NSMenuItem separator items inside FinderSync XPC menus — macOS 15 renders them as blank clickable rows.
         if config.enableScreenshotActions {
             menu.addItem(makeActionItem("立即截屏（保存到此目录）", symbol: "camera.viewfinder", action: .screenshotToFolder))
             menu.addItem(makeActionItem("滚动长截图（保存到此目录）", symbol: "arrow.up.and.down.text.horizontal", action: .scrollingCaptureToFolder))
@@ -67,20 +69,33 @@ public class FinderSyncPrincipal: FIFinderSync {
                 imgSub.addItem(makeActionItem("转为 PNG", symbol: "photo", action: .convertImage, argument: "png"))
                 imgSub.addItem(makeActionItem("转为 JPG", symbol: "photo", action: .convertImage, argument: "jpg"))
                 imgSub.addItem(makeActionItem("转为 HEIC", symbol: "photo", action: .convertImage, argument: "heic"))
-                imgSub.addItem(.separator())
+                imgSub.addItem(makeActionItem("压缩图片 · 轻度 (85%)", symbol: "arrow.down.right.and.arrow.up.left", action: .compressImage, argument: "light"))
+                imgSub.addItem(makeActionItem("压缩图片 · 均衡 (70%)", symbol: "arrow.down.right.and.arrow.up.left", action: .compressImage, argument: "balanced"))
+                imgSub.addItem(makeActionItem("压缩图片 · 高压缩 (50%)", symbol: "arrow.down.right.and.arrow.up.left", action: .compressImage, argument: "strong"))
+                if config.enablePDFTools {
+                    imgSub.addItem(makeActionItem("合并 / 转为 PDF 文档", symbol: "doc.richtext", action: .imagesToPDF))
+                }
                 imgSub.addItem(makeActionItem("生成 macOS .icns 图标", symbol: "app.badge", action: .convertImage, argument: "icns"))
                 let imgItem = NSMenuItem(title: "图片工具", action: nil, keyEquivalent: "")
                 imgItem.image = NSImage(systemSymbolName: "photo.stack", accessibilityDescription: "图片工具")
                 imgItem.submenu = imgSub
                 menu.addItem(imgItem)
             }
-            menu.addItem(.separator())
+        }
+
+        if hasPDFSelection && config.enablePDFTools {
+            let pdfSub = NSMenu(title: "PDF 工具")
+            pdfSub.addItem(makeActionItem("PDF 转为 PNG 图片", symbol: "photo.on.rectangle", action: .pdfToImages, argument: "png"))
+            pdfSub.addItem(makeActionItem("PDF 转为 JPG 图片", symbol: "photo.on.rectangle", action: .pdfToImages, argument: "jpg"))
+            let pdfItem = NSMenuItem(title: "PDF 工具", action: nil, keyEquivalent: "")
+            pdfItem.image = NSImage(systemSymbolName: "doc.text.image", accessibilityDescription: "PDF 工具")
+            pdfItem.submenu = pdfSub
+            menu.addItem(pdfItem)
         }
 
         if config.enableNewFile {
             let newSub = NSMenu(title: "新建文件")
             newSub.addItem(makeActionItem("自定义文件名…", symbol: "square.and.pencil", action: .newFile, argument: "prompt"))
-            newSub.addItem(.separator())
             for tpl in config.newFileTemplates where tpl.enabled {
                 newSub.addItem(makeActionItem(tpl.displayName, symbol: "doc", action: .newFile, argument: tpl.id))
             }
@@ -113,10 +128,32 @@ public class FinderSyncPrincipal: FIFinderSync {
             menu.addItem(makeActionItem("永久删除…", symbol: "trash.slash", action: .deleteDirectly))
         }
 
+        if config.enableZipArchive && hasSelection {
+            menu.addItem(makeActionItem("一键压缩为 ZIP", symbol: "doc.zipper", action: .compressToZip))
+        }
+        if config.enableBatchRename && hasSelection {
+            menu.addItem(makeActionItem("批量重命名…", symbol: "pencil.line", action: .batchRename))
+        }
+        if config.enableFileInfoInspector && (hasSelection || contextTargetDir != nil) {
+            menu.addItem(makeActionItem("查看文件信息 / 校验值", symbol: "info.circle", action: .inspectFileInfo))
+        }
+        if config.enableCustomScripts {
+            let scripts = config.customScripts.filter { $0.enabled }
+            if !scripts.isEmpty {
+                let scriptSub = NSMenu(title: "自定义脚本")
+                for s in scripts {
+                    scriptSub.addItem(makeActionItem(s.displayName, symbol: "terminal", action: .runCustomScript, argument: s.id))
+                }
+                let scriptItem = NSMenuItem(title: "自定义脚本", action: nil, keyEquivalent: "")
+                scriptItem.image = NSImage(systemSymbolName: "applescript", accessibilityDescription: "自定义脚本")
+                scriptItem.submenu = scriptSub
+                menu.addItem(scriptItem)
+            }
+        }
+
         if config.enableOpenWithApps {
             let apps = config.openWithApps.filter { $0.enabled }
             if !apps.isEmpty {
-                menu.addItem(.separator())
                 let openSub = NSMenu(title: "打开方式")
                 for app in apps {
                     openSub.addItem(makeActionItem("在 \(app.displayName) 中打开", symbol: "arrow.up.forward.app", action: .openInApp, argument: app.appPath))
@@ -134,7 +171,6 @@ public class FinderSyncPrincipal: FIFinderSync {
             for p in paths {
                 pathSub.addItem(makeActionItem(p.displayName, symbol: "folder", action: .openCommonPath, argument: p.path))
             }
-            pathSub.addItem(.separator())
             pathSub.addItem(makeActionItem("添加当前目录到常用目录", symbol: "folder.badge.plus", action: .addCommonPath))
             let pathItem = NSMenuItem(title: "常用目录", action: nil, keyEquivalent: "")
             pathItem.image = NSImage(systemSymbolName: "star", accessibilityDescription: "常用目录")
@@ -146,7 +182,6 @@ public class FinderSyncPrincipal: FIFinderSync {
             let hidSub = NSMenu(title: "隐藏文件")
             hidSub.addItem(makeActionItem("显示/隐藏所有隐藏文件", symbol: "eye", action: .toggleHiddenFiles))
             if hasSelection {
-                hidSub.addItem(.separator())
                 hidSub.addItem(makeActionItem("隐藏所选项目", symbol: "eye.slash", action: .hideSelected))
                 hidSub.addItem(makeActionItem("取消隐藏所选项目", symbol: "eye", action: .unhideSelected))
             }
@@ -156,7 +191,6 @@ public class FinderSyncPrincipal: FIFinderSync {
             menu.addItem(hidItem)
         }
 
-        menu.addItem(.separator())
         menu.addItem(makeActionItem("RightClickPro 设置…", symbol: "gearshape", action: .openPreferences))
 
         return menu
