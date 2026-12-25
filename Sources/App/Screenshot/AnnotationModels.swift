@@ -385,6 +385,12 @@ public final class AnnotationDocument {
         return true
     }
 
+    func resetForNewSelection() {
+        items.removeAll()
+        undoStack.removeAll()
+        redoStack.removeAll()
+    }
+
     public func clear() {
         guard !items.isEmpty else { return }
         undoStack.append(items)
@@ -442,10 +448,25 @@ public enum AnnotationRenderer {
         canvasSize: CGSize,
         selectedID: UUID? = nil
     ) {
-        for item in items {
-            try? drawItem(item, in: ctx, baseImage: baseImage, canvasSize: canvasSize, strict: false)
+        let masks = items.filter { $0.tool == .solidRedact }
+        var source = baseImage
+        if let baseImage, needsMaskedSource(items, masks) {
+            source = try? renderFinalImageStrict(baseImage: baseImage, annotations: masks, logicalSize: canvasSize)
+        }
+        for item in items.filter({ $0.tool != .solidRedact }) + masks {
+            try? drawItem(item, in: ctx, baseImage: source, canvasSize: canvasSize, strict: false)
             if item.id == selectedID {
                 drawSelectionOutline(for: item, in: ctx)
+            }
+        }
+    }
+
+    private static func needsMaskedSource(_ items: [AnnotationItem], _ masks: [AnnotationItem]) -> Bool {
+        items.contains { item in
+            switch item.tool {
+            case .loupe, .blur, .mosaic:
+                return masks.contains { $0.boundingRect.intersects(item.boundingRect.insetBy(dx: -2, dy: -2)) }
+            default: return false
             }
         }
     }
@@ -607,7 +628,8 @@ public enum AnnotationRenderer {
             // Completely opaque solid fill — zero original pixels remain underneath.
             let opaqueColor = AnnotationPalette.cgColor(hex: item.colorHex, alpha: 1.0)
             ctx.setFillColor(opaqueColor)
-            ctx.fill(rect)
+            ctx.setShouldAntialias(false)
+            ctx.fill(ctx.convertToUserSpace(ctx.convertToDeviceSpace(rect).integral))
 
         case .loupe:
             let lensRect = item.boundingRect.intersection(CGRect(origin: .zero, size: canvasSize))
@@ -846,8 +868,19 @@ public enum AnnotationRenderer {
         ctx.saveGState()
         ctx.translateBy(x: 0, y: CGFloat(height))
         ctx.scaleBy(x: scaleX, y: -scaleY)
-        for item in annotations {
-            try drawItem(item, in: ctx, baseImage: compatibleBase, canvasSize: logicalSize, strict: true)
+        // A magnifier can project a small redaction outside the original mask.
+        // Sample a sanitized snapshot, then keep solid masks above every other tool.
+        let masks = annotations.filter { $0.tool == .solidRedact }
+        var source = compatibleBase
+        if needsMaskedSource(annotations, masks) {
+            for item in masks {
+                try drawItem(item, in: ctx, baseImage: nil, canvasSize: logicalSize, strict: true)
+            }
+            guard let sanitized = ctx.makeImage() else { throw AnnotationRenderError.imageExportFailed }
+            source = sanitized
+        }
+        for item in annotations.filter({ $0.tool != .solidRedact }) + masks {
+            try drawItem(item, in: ctx, baseImage: source, canvasSize: logicalSize, strict: true)
         }
         ctx.restoreGState()
 

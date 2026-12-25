@@ -112,7 +112,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         menu.addItem(.separator())
 
         // Screenshot history
-        ScreenshotHistoryStore.shared.load()
+        ScreenshotHistoryStore.shared.load(config: config)
         let historyItems = ScreenshotHistoryStore.shared.items.prefix(8)
         let historyTitle = config.recordsHistory ? "最近截屏" : "最近截屏（已暂停记录）"
         let historySub = NSMenu(title: historyTitle)
@@ -125,8 +125,8 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
                 let entrySub = NSMenu(title: entry.displayTitle)
                 entrySub.addItem(makeItem("复制到剪贴板") {
                     if let cg = ScreenshotHistoryStore.shared.loadCGImage(for: entry) {
-                        ScreenCaptureEngine.copyImageToPasteboard(cg)
-                        ToastHUD.show("已复制历史截图")
+                        let copied = ScreenCaptureEngine.copyImageToPasteboard(cg)
+                        ToastHUD.show(copied ? "已复制历史截图" : "复制失败，请重试或另存为")
                     }
                 })
                 entrySub.addItem(makeItem("贴图置顶") {
@@ -159,8 +159,8 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
                 alert.addButton(withTitle: "清空历史")
                 NSApp.activate(ignoringOtherApps: true)
                 if alert.runModal() == .alertSecondButtonReturn {
-                    ScreenshotHistoryStore.shared.clearAll()
-                    ToastHUD.show("已清空截图历史")
+                    let cleared = ScreenshotHistoryStore.shared.clearAll()
+                    ToastHUD.show(cleared ? "已清空截图历史" : "部分历史未能清除，请检查文件权限")
                 }
             })
         }

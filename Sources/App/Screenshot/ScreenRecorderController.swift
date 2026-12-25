@@ -208,16 +208,74 @@ public enum GIFEncoder {
             kCGImageDestinationLossyCompressionQuality: clampedQuality,
         ]
         for frameURL in frameURLs {
-            autoreleasepool {
-                if let src = CGImageSourceCreateWithURL(frameURL as CFURL, nil),
-                   let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) {
-                    CGImageDestinationAddImage(destination, cg, frameProperties as CFDictionary)
+            try autoreleasepool {
+                guard let src = CGImageSourceCreateWithURL(frameURL as CFURL, nil),
+                      let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+                    throw NSError(domain: "GIFEncoder", code: 4, userInfo: [NSLocalizedDescriptionKey: "录制帧丢失或损坏"])
                 }
+                CGImageDestinationAddImage(destination, cg, frameProperties as CFDictionary)
             }
         }
         guard CGImageDestinationFinalize(destination) else {
             throw NSError(domain: "GIFEncoder", code: 3, userInfo: [NSLocalizedDescriptionKey: "GIF 编码失败"])
         }
+    }
+}
+
+// All transitions run on the main queue. Cancelled jobs must never start a later session.
+final class RecordingCountdown {
+    private var token: UUID?
+    private var work: DispatchWorkItem?
+    private var monitor: Any?
+    var pending: Bool { token != nil }
+
+    func schedule(seconds: Int, begin: @escaping () -> Void) {
+        cancel()
+        let id = UUID()
+        token = id
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.token == id else { return }
+            self.cancel()
+            begin()
+        }
+        work = item
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            if event.keyCode == 53, self?.cancel() == true {
+                ToastHUD.show("已取消录屏倒计时")
+                return nil
+            }
+            return event
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(seconds), execute: item)
+    }
+
+    @discardableResult
+    func cancel() -> Bool {
+        guard token != nil else { return false }
+        token = nil
+        work?.cancel()
+        work = nil
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
+        return true
+    }
+}
+
+// Protected by the recorder state lock. Multiple stop requests share one result.
+struct RecordingStop {
+    private(set) var pending = false
+    private var callbacks: [(Bool) -> Void] = []
+
+    mutating func begin(_ completion: ((Bool) -> Void)?) -> Bool {
+        if let completion { callbacks.append(completion) }
+        guard !pending else { return false }
+        pending = true
+        return true
+    }
+
+    mutating func drain() -> [(Bool) -> Void] {
+        defer { pending = false; callbacks.removeAll() }
+        return callbacks
     }
 }
 
@@ -245,7 +303,9 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
     private let stateLock = NSLock()
     private var isRecording = false
     private var isStarting = false
-    private var isStopping = false
+    private var stop = RecordingStop()
+    private var isStopping: Bool { stop.pending }
+    private var preparingFullScreen = false
     private var currentFormat: RecordingFormat = .mp4
     private var outputURL: URL?
 
@@ -260,7 +320,7 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
     private var lastVideoPTS: CMTime = .invalid
     private var elapsedSeconds: Int = 0
     private var uiTimer: Timer?
-    private var countdownWorkItem: DispatchWorkItem?
+    private let countdown = RecordingCountdown()
 
     // GIF disk-spooled state (keeps peak RAM minimal during long recordings)
     private let gifSpoolBudgetBytes: Int64 = 180 * 1024 * 1024 // ~180 MB disk spool cap
@@ -278,7 +338,9 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
     }
 
     public func toggleOrStartSelection(format: RecordingFormat? = nil, saveDirectory: URL? = nil) {
-        if isCurrentlyRecording {
+        if countdown.cancel() {
+            ToastHUD.show("已取消录屏倒计时")
+        } else if isCurrentlyRecording {
             stopRecording(cancel: false)
         } else {
             startSelectionForRecording(format: format, saveDirectory: saveDirectory)
@@ -287,7 +349,7 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
 
     public func startSelectionForRecording(format: RecordingFormat? = nil, saveDirectory: URL? = nil) {
         stateLock.lock()
-        let busy = isRecording || isStarting || isStopping
+        let busy = isRecording || isStarting || isStopping || countdown.pending || preparingFullScreen
         stateLock.unlock()
         if busy {
             ToastHUD.show("当前正在录屏中，请先停止")
@@ -303,14 +365,16 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
 
     public func startFullScreenRecording(format: RecordingFormat? = nil, saveDirectory: URL? = nil) {
         stateLock.lock()
-        let busy = isRecording || isStarting || isStopping
+        let busy = isRecording || isStarting || isStopping || countdown.pending || preparingFullScreen
         stateLock.unlock()
         if busy {
             ToastHUD.show("当前正在录屏中，请先停止")
             return
         }
         let chosenFormat = format ?? AppConfigStore.load().screenshot.recordingFormat
+        preparingFullScreen = true
         Task { @MainActor in
+            defer { self.preparingFullScreen = false }
             do {
                 let displays = try await ScreenCaptureEngine.captureAllDisplays()
                 let mouseLoc = NSEvent.mouseLocation
@@ -333,13 +397,10 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
         let config = AppConfigStore.load().screenshot
         let countdown = max(0, config.recordingCountdownSeconds)
         if countdown > 0 {
-            ToastHUD.show("\(countdown) 秒后开始录屏（\(format.displayName)）…", duration: Double(min(countdown, 2)))
-            let work = DispatchWorkItem { [weak self] in
+            ToastHUD.show("\(countdown) 秒后开始录屏，再按录屏快捷键取消", duration: Double(countdown))
+            self.countdown.schedule(seconds: countdown) { [weak self] in
                 self?.beginRecording(display: display, localRect: localRect, format: format, saveDirectory: saveDirectory)
             }
-            countdownWorkItem?.cancel()
-            countdownWorkItem = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(countdown), execute: work)
         } else {
             beginRecording(display: display, localRect: localRect, format: format, saveDirectory: saveDirectory)
         }
@@ -423,13 +484,18 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
                 if config.playSound { ScreenCaptureEngine.playCaptureSound() }
             } catch {
                 self.cleanupWriterOnFailure()
-                if wantSystemAudio || wantMic {
-                    ToastHUD.show("音轨启动失败，未开始静音录制：\(error.localizedDescription)", duration: 3.5)
-                } else {
-                    ToastHUD.show("录屏启动失败：\(error.localizedDescription)", duration: 3.0)
-                }
+                ToastHUD.show("录屏启动失败：\(error.localizedDescription)", duration: 3.5)
             }
         }
+    }
+
+    static func selectedDisplay<T>(_ id: CGDirectDisplayID, in displays: [T],
+                                   by key: KeyPath<T, CGDirectDisplayID>) -> T? {
+        displays.first { $0[keyPath: key] == id }
+    }
+
+    static func tracksComplete(videoCount: Int, audioCount: Int, requiredAudio: Int, writtenAudio: Int) -> Bool {
+        videoCount > 0 && audioCount >= requiredAudio && writtenAudio >= requiredAudio
     }
 
     private func startSCStream(
@@ -444,8 +510,9 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
         captureMic: Bool
     ) async throws {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        guard let scDisplay = content.displays.first(where: { $0.displayID == display.displayID }) ?? content.displays.first else {
-            throw NSError(domain: "ScreenRecorder", code: 10, userInfo: [NSLocalizedDescriptionKey: "未找到对应显示器"])
+        guard let scDisplay = Self.selectedDisplay(display.displayID, in: content.displays, by: \.displayID),
+              CGDisplayBounds(display.displayID).size == display.screenFrame.size else {
+            throw NSError(domain: "ScreenRecorder", code: 10, userInfo: [NSLocalizedDescriptionKey: "目标显示器已断开或分辨率已变化，请重新框选"])
         }
         let ownPID = ProcessInfo.processInfo.processIdentifier
         let excludedApps = content.applications.filter { $0.processID == ownPID }
@@ -528,7 +595,6 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
         stateLock.lock()
         isStarting = false
         isRecording = true
-        isStopping = false
         stateLock.unlock()
     }
 
@@ -585,19 +651,21 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
         var sysInput: AVAssetWriterInput?
         if includeSystemAudio {
             let input = makeAudioWriterInput()
-            if writer.canAdd(input) {
-                writer.add(input)
-                sysInput = input
+            guard writer.canAdd(input) else {
+                throw NSError(domain: "ScreenRecorder", code: 12, userInfo: [NSLocalizedDescriptionKey: "无法添加系统声音音轨"])
             }
+            writer.add(input)
+            sysInput = input
         }
 
         var micInput: AVAssetWriterInput?
         if includeMicrophone {
             let input = makeAudioWriterInput()
-            if writer.canAdd(input) {
-                writer.add(input)
-                micInput = input
+            guard writer.canAdd(input) else {
+                throw NSError(domain: "ScreenRecorder", code: 12, userInfo: [NSLocalizedDescriptionKey: "无法添加麦克风音轨"])
             }
+            writer.add(input)
+            micInput = input
         }
 
         guard writer.startWriting() else {
@@ -749,15 +817,20 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
         }
     }
 
-    public func stopRecording(cancel: Bool, completion: (() -> Void)? = nil) {
-        stateLock.lock()
-        guard isRecording && !isStopping else {
-            stateLock.unlock()
-            completion?()
+    public func stopRecording(cancel: Bool, completion: ((Bool) -> Void)? = nil) {
+        if countdown.cancel() {
+            DispatchQueue.main.async { completion?(true) }
             return
         }
-        isStopping = true
+        stateLock.lock()
+        guard isRecording else {
+            stateLock.unlock()
+            DispatchQueue.main.async { completion?(false) }
+            return
+        }
+        let shouldStop = stop.begin(completion)
         stateLock.unlock()
+        guard shouldStop else { return }
 
         stopUITimer()
         hideRecordingChrome()
@@ -772,15 +845,15 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
             try? await activeStream?.stopCapture()
             self.writerQueue.async {
                 if format == .mp4 {
-                    self.finalizeMP4(url: targetURL, cancel: cancel, completion: completion)
+                    self.finalizeMP4(url: targetURL, cancel: cancel)
                 } else {
-                    self.finalizeGIF(url: targetURL, cancel: cancel, completion: completion)
+                    self.finalizeGIF(url: targetURL, cancel: cancel)
                 }
             }
         }
     }
 
-    private func finalizeMP4(url: URL?, cancel: Bool, completion: (() -> Void)?) {
+    private func finalizeMP4(url: URL?, cancel: Bool) {
         let writer = assetWriter
         let vInput = videoInput
         let sysInput = systemAudioInput
@@ -796,10 +869,9 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
         if cancel || !didStart {
             writer?.cancelWriting()
             if let url = url { try? FileManager.default.removeItem(at: url) }
-            resetStateFlags()
             DispatchQueue.main.async {
                 ToastHUD.show(cancel ? "已取消录屏" : "录屏时间过短，未生成视频")
-                completion?()
+                self.finishStop(success: cancel)
             }
             return
         }
@@ -807,15 +879,20 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
         vInput?.markAsFinished()
         sysInput?.markAsFinished()
         micInput?.markAsFinished()
-        writer?.finishWriting {
-            let status = writer?.status ?? .failed
-            let errorDesc = writer?.error?.localizedDescription
-            self.resetStateFlags()
+        guard let writer else {
+            DispatchQueue.main.async { self.finishStop(success: false) }
+            return
+        }
+        let requiredAudio = [sysInput, micInput].compactMap { $0 }.count
+        let writtenAudio = [systemAudioGate, microphoneAudioGate].filter { $0.lastPTS.isValid }.count
+        writer.finishWriting {
+            let status = writer.status
+            let errorDesc = writer.error?.localizedDescription
 
             guard status == .completed, let url = url, FileManager.default.fileExists(atPath: url.path) else {
                 DispatchQueue.main.async {
                     ToastHUD.show("录屏保存失败：\(errorDesc ?? "编码异常")", duration: 3.0)
-                    completion?()
+                    self.finishStop(success: false)
                 }
                 return
             }
@@ -824,7 +901,9 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
             Task {
                 let asset = AVURLAsset(url: url)
                 let tracks = (try? await asset.loadTracks(withMediaType: .video)) ?? []
-                let playable = !tracks.isEmpty
+                let audio = (try? await asset.loadTracks(withMediaType: .audio)) ?? []
+                let playable = Self.tracksComplete(videoCount: tracks.count, audioCount: audio.count,
+                                                   requiredAudio: requiredAudio, writtenAudio: writtenAudio)
                 await MainActor.run {
                     if playable {
                         if AppConfigStore.load().screenshot.playSound { ScreenCaptureEngine.playCaptureSound() }
@@ -833,15 +912,15 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
                             NSWorkspace.shared.activateFileViewerSelecting([url])
                         }
                     } else {
-                        ToastHUD.show("录屏文件校验失败（无有效视频轨）", duration: 3.0)
+                        ToastHUD.show(tracks.isEmpty ? "录屏无有效视频轨" : "录屏缺少所选音轨，已保留视频，请检查", duration: 3.0)
                     }
-                    completion?()
+                    self.finishStop(success: playable)
                 }
             }
         }
     }
 
-    private func finalizeGIF(url: URL?, cancel: Bool, completion: (() -> Void)?) {
+    private func finalizeGIF(url: URL?, cancel: Bool) {
         let frameURLs = gifFrameURLs
         let spoolDir = gifSpoolDir
         let fps = gifFPS
@@ -852,18 +931,16 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
 
         if cancel || frameURLs.isEmpty {
             if let dir = spoolDir { try? FileManager.default.removeItem(at: dir) }
-            resetStateFlags()
             DispatchQueue.main.async {
                 ToastHUD.show(cancel ? "已取消 GIF 录制" : "未捕获到有效帧")
-                completion?()
+                self.finishStop(success: cancel)
             }
             return
         }
 
         guard let url = url else {
             if let dir = spoolDir { try? FileManager.default.removeItem(at: dir) }
-            resetStateFlags()
-            DispatchQueue.main.async { completion?() }
+            DispatchQueue.main.async { self.finishStop(success: false) }
             return
         }
 
@@ -878,30 +955,36 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
             }
             do {
                 try GIFEncoder.writeGIF(frameURLs: frameURLs, fps: fps, quality: quality, to: url)
-                self.resetStateFlags()
                 DispatchQueue.main.async {
                     if AppConfigStore.load().screenshot.playSound { ScreenCaptureEngine.playCaptureSound() }
                     ToastHUD.show("GIF 已保存：\(url.lastPathComponent)")
                     if AppConfigStore.load().screenshot.revealInFinderAfterSave {
                         NSWorkspace.shared.activateFileViewerSelecting([url])
                     }
-                    completion?()
+                    self.finishStop(success: true)
                 }
             } catch {
-                self.resetStateFlags()
                 DispatchQueue.main.async {
                     ToastHUD.show("GIF 保存失败：\(error.localizedDescription)", duration: 3.0)
-                    completion?()
+                    self.finishStop(success: false)
                 }
             }
         }
+    }
+
+    private func finishStop(success: Bool) {
+        stateLock.lock()
+        isRecording = false
+        isStarting = false
+        let waiting = stop.drain()
+        stateLock.unlock()
+        for callback in waiting { callback(success) }
     }
 
     private func resetStateFlags() {
         stateLock.lock()
         isRecording = false
         isStarting = false
-        isStopping = false
         stateLock.unlock()
     }
 
@@ -990,8 +1073,7 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
     }
 
     private func stopUITimer() {
-        countdownWorkItem?.cancel()
-        countdownWorkItem = nil
+        countdown.cancel()
         uiTimer?.invalidate()
         uiTimer = nil
     }

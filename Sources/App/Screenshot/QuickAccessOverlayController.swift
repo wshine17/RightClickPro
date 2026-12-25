@@ -176,8 +176,8 @@ public final class QuickAccessOverlayController: NSObject {
                 displayIndex: idx + 1,
                 frame: NSRect(x: 0, y: y, width: cardWidth, height: effectiveCardHeight),
                 onCopy: {
-                    ScreenCaptureEngine.copyImageToPasteboard(entry.image)
-                    ToastHUD.show("已复制第 #\(idx + 1) 张截图")
+                    let copied = ScreenCaptureEngine.copyImageToPasteboard(entry.image)
+                    ToastHUD.show(copied ? "已复制第 #\(idx + 1) 张截图" : "复制失败，请重试或另存为")
                 },
                 onPin: {
                     PinWindowManager.shared.pin(cgImage: entry.image)

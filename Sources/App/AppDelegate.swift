@@ -17,6 +17,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let cfg = AppConfigStore.load()
+        ScreenshotHistoryStore.shared.load(config: cfg.screenshot)
         menuBar.setup()
         menuBar.setVisible(!cfg.screenshot.hideMenuBarIcon)
         registerHotkeysIfChanged()
@@ -70,13 +71,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let response = alert.runModal()
         switch response {
         case .alertFirstButtonReturn:
-            ScreenRecorderController.shared.stopRecording(cancel: false) {
-                NSApp.reply(toApplicationShouldTerminate: true)
+            ScreenRecorderController.shared.stopRecording(cancel: false) { success in
+                NSApp.reply(toApplicationShouldTerminate: success)
             }
             return .terminateLater
         case .alertSecondButtonReturn:
-            ScreenRecorderController.shared.stopRecording(cancel: true) {
-                NSApp.reply(toApplicationShouldTerminate: true)
+            ScreenRecorderController.shared.stopRecording(cancel: true) { success in
+                NSApp.reply(toApplicationShouldTerminate: success)
             }
             return .terminateLater
         default:

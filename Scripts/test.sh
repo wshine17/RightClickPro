@@ -40,6 +40,7 @@ SOURCES=(
   "$ROOT/Tests/StitchRegression.swift"
   "$ROOT/Tests/OverlayRegression.swift"
   "$ROOT/Tests/StabilityRegression.swift"
+  "$ROOT/Tests/Release143Tests.swift"
   "$ROOT/Tests/CoreTests.swift"
 )
 

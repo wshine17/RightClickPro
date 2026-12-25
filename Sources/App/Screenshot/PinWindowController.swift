@@ -298,8 +298,8 @@ public final class PinWindowController: NSWindowController {
     }
 
     func copyImage() {
-        ScreenCaptureEngine.copyImageToPasteboard(cgImage)
-        ToastHUD.show("已复制贴图")
+        let copied = ScreenCaptureEngine.copyImageToPasteboard(cgImage)
+        ToastHUD.show(copied ? "已复制贴图" : "复制失败，请重试或另存为")
     }
 
     func saveImage() {

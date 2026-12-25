@@ -1,6 +1,8 @@
 import Foundation
 import CoreGraphics
 import ImageIO
+import CoreImage
+import Darwin
 import PDFKit
 
 public enum ImageConvertTarget: String {
@@ -77,6 +79,23 @@ public struct ImageCompressionResult: Equatable, Sendable {
 }
 
 public enum ImageConverterService {
+    private static let orientationContext = CIContext()
+
+    static func orientedImage(_ url: URL) throws -> CGImage {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let raw = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+            throw ImageConvertError.unreadableSource(url.lastPathComponent)
+        }
+        let metadata = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
+        guard let orientation = metadata?[kCGImagePropertyOrientation] as? NSNumber,
+              (2...8).contains(orientation.intValue) else { return raw }
+        let corrected = CIImage(cgImage: raw).oriented(forExifOrientation: orientation.int32Value)
+        guard let image = orientationContext.createCGImage(corrected, from: corrected.extent) else {
+            throw ImageConvertError.unreadableSource(url.lastPathComponent)
+        }
+        return image
+    }
+
     public static func writeBlankPDF(to destination: URL) throws {
         var mediaBox = CGRect(x: 0, y: 0, width: 595, height: 842) // A4 portrait
         guard let consumer = CGDataConsumer(url: destination as CFURL),
@@ -98,12 +117,7 @@ public enum ImageConverterService {
         }
         var images: [CGImage] = []
         for url in sourceURLs {
-            guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
-                  let cg = CGImageSourceCreateImageAtIndex(src, 0, nil)
-            else {
-                throw ImageConvertError.unreadableSource(url.lastPathComponent)
-            }
-            images.append(cg)
+            images.append(try orientedImage(url))
         }
         let dir = first.deletingLastPathComponent()
         let baseStem = first.deletingPathExtension().lastPathComponent
@@ -235,43 +249,29 @@ public enum ImageConverterService {
             idx += 1
         }
 
-        if sourceURLs.count == 1 {
-            let res = try runProcess(
-                executable: "/usr/bin/ditto",
-                arguments: ["-c", "-k", "--keepParent", first.path, outputURL.path]
-            )
-            guard res.status == 0, fm.fileExists(atPath: outputURL.path) else {
-                throw ImageConvertError.destinationFailed(res.stderr.isEmpty ? "压缩失败" : res.stderr)
-            }
-        } else {
-            let allSameParent = sourceURLs.allSatisfy { $0.deletingLastPathComponent().standardizedFileURL == parentDir.standardizedFileURL }
-            if allSameParent {
-                let p = Process()
-                p.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
-                p.currentDirectoryURL = parentDir
-                var args = ["-r", "-y", "-q", outputURL.path]
-                args.append(contentsOf: sourceURLs.map(\.lastPathComponent))
-                args.append(contentsOf: ["-x", "*.DS_Store"])
-                p.arguments = args
-                let errPipe = Pipe()
-                p.standardError = errPipe
-                try p.run()
-                p.waitUntilExit()
-                guard p.terminationStatus == 0, fm.fileExists(atPath: outputURL.path) else {
-                    let msg = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-                    throw ImageConvertError.destinationFailed(msg.isEmpty ? "ZIP 压缩失败" : msg)
-                }
-            } else {
-                var args = ["-r", "-j", "-q", outputURL.path]
-                args.append(contentsOf: sourceURLs.map(\.path))
-                let res = try runProcess(executable: "/usr/bin/zip", arguments: args)
-                guard res.status == 0, fm.fileExists(atPath: outputURL.path) else {
-                    throw ImageConvertError.destinationFailed(res.stderr.isEmpty ? "ZIP 压缩失败" : res.stderr)
-                }
-            }
+        // Match every selected item literally. Never publish a partially written archive.
+        let stage = parentDir.appendingPathComponent(".rcp-\(UUID()).zip")
+        defer { try? fm.removeItem(at: stage) }
+        for file in sourceURLs where !fm.fileExists(atPath: file.path) {
+            throw ImageConvertError.unreadableSource(file.lastPathComponent)
         }
-
-        let size = ((try? fm.attributesOfItem(atPath: outputURL.path)[.size] as? NSNumber)?.int64Value) ?? 0
+        let sameFolder = sourceURLs.allSatisfy { $0.deletingLastPathComponent().standardizedFileURL == parentDir.standardizedFileURL }
+        let result: (status: Int32, stdout: String, stderr: String)
+        if sourceURLs.count == 1 {
+            result = try runProcess(executable: "/usr/bin/ditto", arguments: ["-c", "-k", "--keepParent", first.path, stage.path])
+        } else {
+            let inputs = sameFolder ? sourceURLs.map { "./" + $0.lastPathComponent } : sourceURLs.map(\.path)
+            let flags = sameFolder ? ["-r", "-y", "-q"] : ["-r", "-y", "-j", "-q"]
+            result = try runProcess(executable: "/usr/bin/zip", arguments:
+                flags + ["-MM", "-nw", stage.path, "--"] + inputs, directory: parentDir)
+        }
+        guard result.status == 0, fm.fileExists(atPath: stage.path) else {
+            throw ImageConvertError.destinationFailed(result.stderr.isEmpty ? "未能完整压缩所选文件" : result.stderr)
+        }
+        let size = (try fm.attributesOfItem(atPath: stage.path)[.size] as? NSNumber)?.int64Value ?? 0
+        guard size > 0, renamex_np(stage.path, outputURL.path, UInt32(RENAME_EXCL)) == 0 else {
+            throw ImageConvertError.destinationFailed("压缩包无法保存或目标已存在")
+        }
         return (outputURL, size)
     }
 
@@ -279,11 +279,7 @@ public enum ImageConverterService {
     public static func compress(sourceURL: URL, preset: ImageCompressionPreset) throws -> ImageCompressionResult {
         let fm = FileManager.default
         let origBytes = ((try? fm.attributesOfItem(atPath: sourceURL.path)[.size] as? NSNumber)?.int64Value) ?? 0
-        guard let source = CGImageSourceCreateWithURL(sourceURL as CFURL, nil),
-              var cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil)
-        else {
-            throw ImageConvertError.unreadableSource(sourceURL.lastPathComponent)
-        }
+        var cgImage = try orientedImage(sourceURL)
 
         if let maxEdge = preset.maxLongEdge {
             let longest = max(cgImage.width, cgImage.height)
@@ -341,11 +337,7 @@ public enum ImageConverterService {
             return try generateICNS(from: sourceURL)
         }
 
-        guard let source = CGImageSourceCreateWithURL(sourceURL as CFURL, nil),
-              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil)
-        else {
-            throw ImageConvertError.unreadableSource(sourceURL.lastPathComponent)
-        }
+        let cgImage = try orientedImage(sourceURL)
 
         guard let utType = target.utType else {
             throw ImageConvertError.destinationFailed(sourceURL.lastPathComponent)
@@ -390,13 +382,7 @@ public enum ImageConverterService {
 
         // Convert source to PNG first so sips handles any input cleanly
         let basePNG = tempRoot.appendingPathComponent("base.png")
-        let prep = try runProcess(
-            executable: "/usr/bin/sips",
-            arguments: ["-s", "format", "png", sourceURL.path, "--out", basePNG.path]
-        )
-        guard prep.status == 0 else {
-            throw ImageConvertError.icnsToolFailed(prep.stderr.isEmpty ? "sips 格式预处理失败" : prep.stderr)
-        }
+        try ScreenCaptureEngine.writeImage(orientedImage(sourceURL), to: basePNG, format: .png)
 
         for (px, filename) in sizes {
             let outPath = iconsetURL.appendingPathComponent(filename).path
@@ -436,25 +422,19 @@ public enum ImageConverterService {
         return candidate
     }
 
-    private static func runProcess(executable: String, arguments: [String]) throws -> (status: Int32, stdout: String, stderr: String) {
+    private static func runProcess(executable: String, arguments: [String], directory: URL? = nil) throws -> (status: Int32, stdout: String, stderr: String) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
 
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        process.standardOutput = outPipe
-        process.standardError = errPipe
-
+        process.currentDirectoryURL = directory
+        let messages = Pipe()
+        process.standardOutput = messages
+        process.standardError = messages
         try process.run()
+        let data = messages.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
-
-        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-        return (
-            process.terminationStatus,
-            String(data: outData, encoding: .utf8) ?? "",
-            String(data: errData, encoding: .utf8) ?? ""
-        )
+        let output = String(decoding: data, as: UTF8.self)
+        return (process.terminationStatus, output, output)
     }
 }

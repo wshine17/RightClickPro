@@ -163,7 +163,7 @@ public final class ScreenshotDeliveryService: @unchecked Sendable {
         intent: ScreenshotDeliveryIntent,
         config: ScreenshotConfig,
         historyStore: ScreenshotHistoryStore,
-        clipboardWriter: (CGImage) -> Void,
+        clipboardWriter: (CGImage) -> Bool,
         alreadyCopied: Bool = false
     ) -> ScreenshotDeliveryOutcome {
         let plan = Self.makePlan(intent: intent, config: config)
@@ -172,8 +172,7 @@ public final class ScreenshotDeliveryService: @unchecked Sendable {
         var errorMessage: String?
 
         if plan.shouldCopy && !didCopy {
-            clipboardWriter(image)
-            didCopy = true
+            didCopy = clipboardWriter(image)
         }
 
         if let folder = plan.shouldSaveToFolder {
@@ -241,8 +240,25 @@ public final class ScreenshotDeliveryService: @unchecked Sendable {
         var didRecordHistory = historyAlreadyRecorded
 
         if plan.shouldCopy && !didCopy {
-            copyWithSequenceGuard(image)
-            didCopy = true
+            didCopy = copyWithSequenceGuard(image)
+            if !didCopy {
+                if plan.shouldSaveToFolder == nil {
+                    DispatchQueue.main.async {
+                        let alert = NSAlert()
+                        alert.messageText = "复制失败，截图仍在内存中"
+                        alert.addButton(withTitle: "重试")
+                        alert.addButton(withTitle: "另存为")
+                        alert.addButton(withTitle: "取消")
+                        switch alert.runModal() {
+                        case .alertFirstButtonReturn: self.deliver(image: image, intent: .explicitCopyOnly)
+                        case .alertSecondButtonReturn: self.presentSavePanel(image: image, config: config, recordHistory: false)
+                        default: break
+                        }
+                    }
+                    return
+                }
+                ToastHUD.show("复制失败，仍将尝试保存文件")
+            }
         }
 
         guard let folder = plan.shouldSaveToFolder else {
@@ -302,25 +318,20 @@ public final class ScreenshotDeliveryService: @unchecked Sendable {
         }
     }
 
-    private func copyWithSequenceGuard(_ image: CGImage) {
+    private func copyWithSequenceGuard(_ image: CGImage) -> Bool {
         stateLock.lock()
         clipboardSequence += 1
         let mySeq = clipboardSequence
         stateLock.unlock()
 
-        let apply = { [weak self] in
-            guard let self = self else { return }
+        let apply = { () -> Bool in
             self.stateLock.lock()
             let current = self.clipboardSequence
             self.stateLock.unlock()
-            guard mySeq == current else { return }
-            ScreenCaptureEngine.copyImageToPasteboard(image)
+            guard mySeq == current else { return false }
+            return ScreenCaptureEngine.copyImageToPasteboard(image)
         }
-        if Thread.isMainThread {
-            apply()
-        } else {
-            DispatchQueue.main.sync(execute: apply)
-        }
+        return Thread.isMainThread ? apply() : DispatchQueue.main.sync(execute: apply)
     }
 
     private func presentSavePanel(image: CGImage, config: ScreenshotConfig, recordHistory: Bool) {
@@ -387,7 +398,7 @@ public final class ScreenshotDeliveryService: @unchecked Sendable {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "截图保存失败"
-        let copyStatus = alreadyCopied ? "\n（截图已成功复制到剪贴板，重试不会重复覆盖。）" : "\n（当前剪贴板未被修改。）"
+        let copyStatus = alreadyCopied ? "\n（截图已成功复制到剪贴板，重试不会重复覆盖。）" : "\n（未复制本次截图。）"
         alert.informativeText = "目标目录：\(failedFolder.path)\n原因：\(errorMessage)\(copyStatus)"
         alert.addButton(withTitle: "重新选择目录")
         alert.addButton(withTitle: "重试")
@@ -421,8 +432,7 @@ public final class ScreenshotDeliveryService: @unchecked Sendable {
             )
         case .alertThirdButtonReturn:
             if !alreadyCopied {
-                copyWithSequenceGuard(image)
-                ToastHUD.show("已复制到剪贴板")
+                deliver(image: image, intent: .explicitCopyOnly)
             }
         default:
             break

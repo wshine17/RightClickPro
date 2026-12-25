@@ -71,10 +71,17 @@ def finder_program():
 def running_binary(exe):
     # The same pathname can still refer to the pre-upgrade executable in memory.
     ids = pids(exe.name)
-    if len(ids) != 1 or program(ids[0]) != str(exe):
+    # Finder and each Open/Save dialog can legitimately host independent copies.
+    if not ids or (exe != APP / EXT_BIN and len(ids) != 1):
         return False
-    files = output("lsof", "-nP", "-a", "-p", ids[0], "-d", "txt", "-Fin", optional=True)
-    return f"i{exe.stat().st_ino}\nn{exe}\n" in files
+    expected = f"i{exe.stat().st_ino}\nn{exe}\n"
+    for pid in ids:
+        if program(pid) != str(exe):
+            return False
+        files = output("lsof", "-nP", "-a", "-p", pid, "-d", "txt", "-Fin", optional=True)
+        if expected not in files:
+            return False
+    return True
 
 
 def check_runtime():

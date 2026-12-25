@@ -198,7 +198,7 @@ final class PreferencesViewModel: ObservableObject {
     }
 
     func refreshHistoryStats() {
-        ScreenshotHistoryStore.shared.load()
+        ScreenshotHistoryStore.shared.load(config: config.screenshot)
         historyCount = ScreenshotHistoryStore.shared.items.count
         historyUsageText = ScreenshotHistoryStore.shared.formattedDiskUsage()
     }
@@ -213,9 +213,9 @@ final class PreferencesViewModel: ObservableObject {
         let clear = alert.addButton(withTitle: "清空历史")
         clear.hasDestructiveAction = true
         if alert.runModal() == .alertSecondButtonReturn {
-            ScreenshotHistoryStore.shared.clearAll()
+            let cleared = ScreenshotHistoryStore.shared.clearAll()
             refreshHistoryStats()
-            ToastHUD.show("已清空截图历史")
+            ToastHUD.show(cleared ? "已清空截图历史" : "部分历史未能清除，请检查文件权限")
         }
     }
 

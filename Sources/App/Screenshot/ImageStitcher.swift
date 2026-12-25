@@ -354,6 +354,29 @@ private struct Motion {
         // Repetitive lists can match multiple offsets perfectly. Reject ties
         // instead of inventing missing rows or duplicating a whole period.
         guard best < 0.36, runner > best*1.12 + 0.012 else { return nil }
+        // Near-identical text baselines can turn a page jump into a plausible tiny scroll.
+        // A short shift claims almost the whole viewport overlaps, so require a close
+        // match. For noisier large shifts require support in independent horizontal bands.
+        if best >= 0.18 {
+            guard shift > body / 5 else { return nil }
+            var supported = 0
+            for band in 0..<4 {
+                let start = top + (body-shift)*band/4
+                let end = top + (body-shift)*(band+1)/4
+                var mismatch = 0, movement = 0
+                for y in start..<end {
+                    for x in columns {
+                        let a = (y+shift)*previous.sampleWidth+x, b = y*previous.sampleWidth+x
+                        let old = Int(previous.pixels[a]), new = Int(current.pixels[b])
+                        mismatch += min(64, abs(old-new))
+                        movement += min(64, abs(old-Int(current.pixels[a])))
+                        movement += min(64, abs(new-Int(previous.pixels[b])))
+                    }
+                }
+                if movement > 0 && 2*Double(mismatch) < 0.18*Double(movement) { supported += 1 }
+            }
+            guard supported >= 2 else { return nil }
+        }
         // A reverse scroll on a regularly spaced list may look like a weak
         // forward match. Compare both directions before committing any pixels.
         var reverse = [(d: Int, error: Double)]()

@@ -162,7 +162,7 @@ func runAllTests() async throws {
             intent: .defaultComplete,
             config: cfg,
             historyStore: store,
-            clipboardWriter: { _ in clipboardToken = "NEW_IMAGE" }
+            clipboardWriter: { _ in clipboardToken = "NEW_IMAGE"; return true }
         )
         let savedExists = fm.fileExists(atPath: saveDir.path) && ((try? fm.contentsOfDirectory(atPath: saveDir.path).count) ?? 0) == 1
         let histCount = store.items.count
@@ -194,7 +194,7 @@ func runAllTests() async throws {
         assertTrue(!ScreenshotDeliveryService.makePlan(intent: intent, config: stale).shouldRecordHistory, "No History in clipboard-only mode for \(intent)")
     }
     _ = ScreenshotDeliveryService.shared.deliverHeadless(image: sampleImg, intent: .defaultComplete,
-        config: stale, historyStore: existing, clipboardWriter: { _ in })
+        config: stale, historyStore: existing, clipboardWriter: { _ in true })
     let afterIndex = try Data(contentsOf: index)
     assertTrue(oldItems == existing.items && oldIndex == afterIndex && fm.fileExists(atPath: oldItems[0].filePath), "Old history preserved without new entries")
     let saveAsPlan = ScreenshotDeliveryService.makePlan(intent: .explicitSaveAs, config: autoCfg)
@@ -241,7 +241,7 @@ func runAllTests() async throws {
         intent: .defaultComplete,
         config: ScreenshotConfig(saveMode: .saveOnly, saveDirectory: roDir.path, keepHistory: false),
         historyStore: safeStore,
-        clipboardWriter: { _ in roClip = "OVERWRITTEN" }
+        clipboardWriter: { _ in roClip = "OVERWRITTEN"; return true }
     )
     assertTrue(roOutcome.savedURL == nil && roOutcome.saveErrorMessage != nil && roClip == "KEEP_ME", "Read-only save failure reported & clipboard untouched")
 
@@ -751,7 +751,8 @@ func runAllTests() async throws {
     }
 
     try checkStability(in: tmpDir, image: sampleImg)
-    print("\n🎉 All RightClickPro v1.4.2 core & regression tests PASSED!")
+    try checkRelease143(in: tmpDir, image: sampleImg)
+    print("\n🎉 All RightClickPro v1.4.3 core & regression tests PASSED!")
 }
 
 @main

@@ -84,15 +84,37 @@ public struct BatchRenamePlanItem: Identifiable, Equatable, Sendable {
     public var hasChange: Bool { oldName != newName }
 }
 
-public struct BatchRenameExecutionResult: Equatable, Sendable {
-    public let appliedPairs: [(source: URL, destination: URL)]
-    public let failures: [BatchOperationFailure]
+public struct RenamePair: Equatable, Sendable {
+    public let source: URL
+    public let destination: URL
+    private let device: dev_t
+    private let inode: ino_t
+    private let birthSeconds: Int
+    private let birthNanoseconds: Int
 
-    public static func == (lhs: BatchRenameExecutionResult, rhs: BatchRenameExecutionResult) -> Bool {
-        lhs.appliedPairs.map(\.source) == rhs.appliedPairs.map(\.source)
-            && lhs.appliedPairs.map(\.destination) == rhs.appliedPairs.map(\.destination)
-            && lhs.failures == rhs.failures
+    init(_ source: URL, _ destination: URL) throws {
+        var info = stat()
+        guard lstat(source.path, &info) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        self.source = source
+        self.destination = destination
+        device = info.st_dev
+        inode = info.st_ino
+        birthSeconds = info.st_birthtimespec.tv_sec
+        birthNanoseconds = info.st_birthtimespec.tv_nsec
     }
+
+    func matches(_ file: URL) -> Bool {
+        guard let current = try? RenamePair(file, destination) else { return false }
+        return current.device == device && current.inode == inode &&
+            current.birthSeconds == birthSeconds && current.birthNanoseconds == birthNanoseconds
+    }
+}
+
+public struct BatchRenameExecutionResult: Equatable, Sendable {
+    public let appliedPairs: [RenamePair]
+    public let failures: [BatchOperationFailure]
 }
 
 public enum BatchRenameEngine {
@@ -168,15 +190,29 @@ public enum BatchRenameEngine {
             item.conflictReason.map { BatchOperationFailure(path: item.sourceURL.path, reason: $0) }
         }
         guard conflicts.isEmpty else { return .init(appliedPairs: [], failures: conflicts) }
-        return transact(plan.filter(\.hasChange).map { ($0.sourceURL, $0.destinationURL) })
+        var pairs: [RenamePair] = []
+        for item in plan where item.hasChange {
+            do { pairs.append(try RenamePair(item.sourceURL, item.destinationURL)) }
+            catch { return .init(appliedPairs: [], failures: [.init(path: item.sourceURL.path, reason: error.localizedDescription)]) }
+        }
+        return transact(pairs)
     }
 
-    public static func undo(pairs: [(source: URL, destination: URL)]) -> Int {
+    public static func undo(pairs: [RenamePair]) -> Int {
         undoResult(pairs: pairs).appliedPairs.count
     }
 
-    static func undoResult(pairs: [(source: URL, destination: URL)]) -> BatchRenameExecutionResult {
-        transact(pairs.map { ($0.destination, $0.source) })
+    static func undoResult(pairs: [RenamePair]) -> BatchRenameExecutionResult {
+        var reversed: [RenamePair] = []
+        for pair in pairs {
+            guard let reverse = try? RenamePair(pair.destination, pair.source),
+                  pair.matches(pair.destination) else {
+                return .init(appliedPairs: [], failures: [.init(path: pair.destination.path,
+                    reason: "文件已移动或被替换，无法撤销")])
+            }
+            reversed.append(reverse)
+        }
+        return transact(reversed)
     }
 
     // All moves stay in one directory. Check for collisions atomically, including during rollback.
@@ -186,7 +222,7 @@ public enum BatchRenameEngine {
         }
     }
 
-    private static func transact(_ pairs: [(source: URL, destination: URL)]) -> BatchRenameExecutionResult {
+    private static func transact(_ pairs: [RenamePair]) -> BatchRenameExecutionResult {
         var staged: [URL] = []
         var published = 0
         var path = ""
@@ -196,6 +232,9 @@ public enum BatchRenameEngine {
                 let tmp = pair.source.deletingLastPathComponent().appendingPathComponent(".rcp_rename_\(UUID())")
                 try move(pair.source, tmp)
                 staged.append(tmp)
+                guard pair.matches(tmp) else {
+                    throw NSError(domain: "Rename", code: 1, userInfo: [NSLocalizedDescriptionKey: "文件已被替换"])
+                }
             }
             for i in pairs.indices {
                 path = pairs[i].destination.path
@@ -288,7 +327,7 @@ private struct BatchRenameView: View {
     @State var urls: [URL]
     let onClose: () -> Void
     @State private var options = BatchRenameOptions()
-    @State private var lastAppliedPairs: [(source: URL, destination: URL)] = []
+    @State private var lastAppliedPairs: [RenamePair] = []
 
     private var plan: [BatchRenamePlanItem] {
         BatchRenameEngine.buildPlan(urls: urls, options: options)

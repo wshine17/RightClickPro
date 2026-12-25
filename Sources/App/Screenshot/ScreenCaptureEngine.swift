@@ -395,20 +395,16 @@ public enum ScreenCaptureEngine {
         }
     }
 
-    public static func copyImageToPasteboard(_ cgImage: CGImage) {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        // Encode directly in memory to PNG (zero disk writes, zero temp files).
+    public static func copyImageToPasteboard(_ cgImage: CGImage, pasteboard: NSPasteboard = .general) -> Bool {
         let pngBuffer = NSMutableData()
-        if let dest = CGImageDestinationCreateWithData(pngBuffer, "public.png" as CFString, 1, nil) {
-            CGImageDestinationAddImage(dest, cgImage, nil)
-            if CGImageDestinationFinalize(dest) {
-                pasteboard.setData(pngBuffer as Data, forType: .png)
-                return
-            }
-        }
-        let nsImage = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
-        pasteboard.writeObjects([nsImage])
+        guard let dest = CGImageDestinationCreateWithData(pngBuffer, "public.png" as CFString, 1, nil) else { return false }
+        CGImageDestinationAddImage(dest, cgImage, nil)
+        guard CGImageDestinationFinalize(dest) else { return false }
+        // Do not clear the previous pasteboard until a complete payload is ready.
+        let item = NSPasteboardItem()
+        guard item.setData(pngBuffer as Data, forType: .png) else { return false }
+        pasteboard.clearContents()
+        return pasteboard.writeObjects([item])
     }
 
     public static func writeImage(_ cgImage: CGImage, to url: URL, format: ScreenshotFormat) throws {

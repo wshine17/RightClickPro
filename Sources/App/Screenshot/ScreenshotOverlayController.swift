@@ -417,9 +417,24 @@ private final class OverlayCanvasView: NSView {
     private var selectionRect: CGRect? {
         didSet {
             guard oldValue != selectionRect else { return }
+            if let proposed = selectionRect, let oldValue {
+                if !document.items.isEmpty || document.canRedo {
+                    selectionRect = oldValue
+                    scrollHint = "已有标注，选区已锁定"
+                    return
+                }
+                if let frame = selectedWindowInfo?.appKitRect {
+                    let w = min(frame.width, proposed.width), h = min(frame.height, proposed.height)
+                    selectionRect = CGRect(x: min(max(proposed.minX, frame.minX), frame.maxX-w),
+                                           y: min(max(proposed.minY, frame.minY), frame.maxY-h),
+                                           width: w, height: h)
+                }
+            }
             selectionRevision &+= 1
-            selectedWindowInfo = nil
-            selectedWindowImage = nil
+            if selectionRect == nil {
+                selectedWindowInfo = nil
+                selectedWindowImage = nil
+            }
         }
     }
 
@@ -531,7 +546,7 @@ private final class OverlayCanvasView: NSView {
             let requiresBase = document.items.contains { $0.tool == .mosaic || $0.tool == .blur || $0.tool == .loupe }
                 || activeDraftItem?.tool == .mosaic || activeDraftItem?.tool == .blur || activeDraftItem?.tool == .loupe
             let croppedBase = requiresBase ? cropBaseImage(for: sel) : nil
-            if let winImg = selectedWindowImage {
+            if selectedWindowInfo != nil, let winImg = cropBaseImage(for: sel) {
                 ctx.saveGState()
                 ctx.draw(winImg, in: sel)
                 ctx.restoreGState()
@@ -840,7 +855,9 @@ private final class OverlayCanvasView: NSView {
                 return
             }
 
-            document.clear()
+            selectedWindowInfo = nil
+            selectedWindowImage = nil
+            document.resetForNewSelection()
             selectedAnnotationID = nil
             updateToolbarUndoRedo()
             activeTool = .select
@@ -1541,7 +1558,14 @@ private final class OverlayCanvasView: NSView {
     }
 
     private func cropBaseImage(for sel: CGRect) -> CGImage? {
-        if selectedWindowInfo != nil { return selectedWindowImage }
+        if let info = selectedWindowInfo {
+            guard let image = selectedWindowImage else { return nil }
+            let frame = info.appKitRect
+            if sel == frame { return image }
+            let sx = CGFloat(image.width) / frame.width, sy = CGFloat(image.height) / frame.height
+            return image.cropping(to: CGRect(x: (sel.minX-frame.minX)*sx, y: (frame.maxY-sel.maxY)*sy,
+                                             width: sel.width*sx, height: sel.height*sy).integral)
+        }
         let crop = CoordinateMath.appKitLocalToPixelCrop(
             sel,
             screenSize: bounds.size,
@@ -1612,7 +1636,7 @@ private final class OverlayCanvasView: NSView {
         if document.items.isEmpty,
            let info = selectedWindowInfo,
            let sel = selectionRect?.standardized,
-           AppConfigStore.load().screenshot.captureWindowWithShadow,
+           sel == info.appKitRect, AppConfigStore.load().screenshot.captureWindowWithShadow,
            isTabPenetrating || selectedWindowImage != nil {
             let globalRect = CGRect(
                 x: sel.minX + display.screenFrame.minX,

@@ -94,6 +94,29 @@ func checkOverlayWindow() async {
     let selected = ScreenCaptureEngine.samplePixelColor(in: mask.makeImage()!,pixelX:220,pixelY:440)
     assertEqual(selected?.r, 0, "Immediate click displays independent pixels after load")
 
+    layerView.keyDown(with: NSEvent.keyEvent(with:.keyDown, location:.zero, modifierFlags:[],timestamp:2,
+        windowNumber:overlap.windowNumber,context:nil,characters:"\u{F703}",charactersIgnoringModifiers:"\u{F703}",isARepeat:false,keyCode:124)!)
+    mask.setFillColor(NSColor.white.cgColor)
+    mask.fill(bounds)
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(cgContext: mask, flipped: false)
+    layerView.draw(bounds)
+    NSGraphicsContext.restoreGraphicsState()
+    let nudged = ScreenCaptureEngine.samplePixelColor(in: mask.makeImage()!,pixelX:220,pixelY:440)
+    assertEqual(nudged?.r, 0, "Arrow cannot switch independent window to foreground pixels")
+
+    let countdown = RecordingCountdown()
+    var starts = 0
+    countdown.schedule(seconds: 0) { starts += 1 }
+    assertTrue(countdown.pending && countdown.cancel(), "Repeated recording command cancels countdown")
+    try? await Task.sleep(nanoseconds: 20_000_000)
+    assertEqual(starts, 0, "Cancelled countdown does not start recording later")
+
+    let isolated = NSPasteboard.withUniqueName()
+    defer { isolated.releaseGlobally() }
+    assertTrue(ScreenCaptureEngine.copyImageToPasteboard(display.image, pasteboard: isolated) &&
+               isolated.data(forType: .png) != nil, "Clipboard success requires readable PNG on a private pasteboard")
+
     // A completed region callback closes its window. Start a fresh session.
     let win3 = OverlayWindow(sessionID: 3, display: display, windowRects: [front,back],
         lastSelectionGlobalRect: nil, saveDirectory: nil, mode: .regionCallback,

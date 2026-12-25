@@ -89,6 +89,21 @@ class InstallerTests(unittest.TestCase):
         self.replace("finder_program", return_value=str(self.source / installer.EXT_BIN))
         self.assertIn("旧路径", installer.check_runtime())
 
+    def test_finder_dialogs_must_all_load_installed_binary(self):
+        exe = self.app / installer.EXT_BIN
+        exe.parent.mkdir(parents=True)
+        exe.touch()
+        self.replace("pids", return_value=["11", "12"])
+        process = self.replace("program", return_value=str(exe))
+        current = f"i{exe.stat().st_ino}\nn{exe}\n"
+        self.run_command.return_value = current
+        self.assertTrue(installer.running_binary(exe))
+        process.side_effect = [str(exe), str(self.source / installer.EXT_BIN)]
+        self.assertFalse(installer.running_binary(exe))
+        process.side_effect = None
+        self.run_command.side_effect = [current, f"i0\nn{exe}\n"]
+        self.assertFalse(installer.running_binary(exe))
+
     def test_detect_old_process_at_identical_path(self):
         exe = self.app / "version"
         self.replace("program", return_value=str(exe))

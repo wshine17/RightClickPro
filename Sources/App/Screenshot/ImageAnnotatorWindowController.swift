@@ -5,9 +5,7 @@ public final class ImageAnnotatorWindowController: NSWindowController {
     private static var activeControllers: [ImageAnnotatorWindowController] = []
 
     public static func present(fileURL: URL) {
-        guard let src = CGImageSourceCreateWithURL(fileURL as CFURL, nil),
-              let cg = CGImageSourceCreateImageAtIndex(src, 0, nil)
-        else {
+        guard let cg = try? ImageConverterService.orientedImage(fileURL) else {
             ToastHUD.show("无法打开图片：\(fileURL.lastPathComponent)")
             return
         }
@@ -165,8 +163,8 @@ public final class ImageAnnotatorWindowController: NSWindowController {
         canvas.onCancel = { [weak self] in self?.close() }
         canvas.onCopy = { [weak self] in
             guard let self = self, let img = self.renderOutputStrict() else { return }
-            ScreenCaptureEngine.copyImageToPasteboard(img)
-            ToastHUD.show("已复制标注图片")
+            let copied = ScreenCaptureEngine.copyImageToPasteboard(img)
+            ToastHUD.show(copied ? "已复制标注图片" : "复制失败，请重试或另存为")
         }
         canvas.onSave = { [weak self] in
             guard let self = self, let img = self.renderOutputStrict() else { return }
@@ -305,8 +303,8 @@ extension ImageAnnotatorWindowController: ScreenshotToolbarDelegate {
     public func toolbarDidConfirm(_ toolbar: ScreenshotToolbarView) {
         if reviewCompletion != nil { confirmReview(); return }
         guard let img = renderOutputStrict() else { return }
-        ScreenCaptureEngine.copyImageToPasteboard(img)
-        ToastHUD.show("已复制标注图片")
+        let copied = ScreenCaptureEngine.copyImageToPasteboard(img)
+        ToastHUD.show(copied ? "已复制标注图片" : "复制失败，请重试或另存为")
     }
 }
 
