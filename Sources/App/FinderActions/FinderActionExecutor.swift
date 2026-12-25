@@ -63,7 +63,7 @@ public final class FinderActionExecutor: @unchecked Sendable {
                 return .denied("图片工具已在设置中禁用")
             }
         case .imagesToPDF:
-            if !config.enableImageTools && !config.enablePDFTools {
+            if !config.enablePDFTools {
                 return .denied("图片 / PDF 工具已在设置中禁用")
             }
         case .pdfToImages:

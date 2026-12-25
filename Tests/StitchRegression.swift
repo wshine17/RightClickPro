@@ -52,6 +52,37 @@ enum StitchRegression {
             print(ok ? "PASS:" : "FAIL:", label)
             if !ok { failures += 1 }
         }
+        for page in [Page.article, .fine, .sidebar, .rightPanel] {
+            let engine = ImageStitcher()
+            engine.appendFrame(viewport(page, 400))
+            check(engine.setUpward(true), "Switch the seed to upward \(page)")
+            check(engine.composeFinalImage().map(pixels) == pixels(viewport(page,400)), "Seed upright \(page)")
+            var last = 400
+            for offset in [313, 240, 120, 55, 0] {
+                check(engine.appendFrame(viewport(page,offset)) == .appended(deltaPixels: last-offset), "Upward \(page) offset \(offset)")
+                last = offset
+            }
+            check(!engine.setUpward(false), "Reject direction change after stitching")
+            // Fixed UI is tied to viewport y, not document y. Compare the whole
+            // scrolling body at a known width, independently of detected columns.
+            let start = page == .sidebar ? 106 : 0
+            let width = (page == .sidebar || page == .rightPanel) ? 214 : 320
+            let body = CGRect(x:start,y:0,width:width,height:760)
+            let output = viewport(page,0,760).cropping(to:body)!
+            check(engine.composeFinalImage().map(pixels) == pixels(output), "Upward document \(page)")
+            check(engine.composeFinalImage(trimSidebar:false)?.cropping(to:body).map(pixels) == pixels(output), "Untrimmed upward body \(page)")
+            check(engine.incrementalPreviewImage(maxWidth:320).map(pixels) == pixels(output), "Upward preview \(page)")
+            check(engine.undoLastAppend() && engine.totalHeight == 705, "Undo upward stitch")
+            check(engine.appendFrame(viewport(page,0)) == .appended(deltaPixels:55), "Resume upward stitch")
+            check(engine.composeFinalImage().map(pixels) == pixels(output), "Recovered upward pixels \(page)")
+            engine.reset()
+            check(engine.setUpward(false) && !engine.upward, "Direction resets after clear")
+        }
+        let upwardLimit = ImageStitcher(maxTotalHeight: 400)
+        upwardLimit.setUpward(true)
+        upwardLimit.appendFrame(viewport(.fine,120))
+        upwardLimit.appendFrame(viewport(.fine,40))
+        check(upwardLimit.atLimit && upwardLimit.composeFinalImage().map(pixels) == pixels(viewport(.fine,80,400)), "Upward height limit preserves contiguous rows")
         for (page, steps) in [(Page.fine,[3,17,101,57,2]),(.article,[31,75,51,118,9]),(.blankBand,[105,107]),(.sidebar,[85,61]),(.rightPanel,[85,61]),(.fine,[235,99])] {
             let engine = ImageStitcher()
             engine.appendFrame(viewport(page,0))

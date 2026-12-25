@@ -26,8 +26,9 @@ public final class ScreenshotToolbarView: NSVisualEffectView {
     public private(set) var selectedLineWidth: CGFloat = 3.5
 
     private var toolButtons: [AnnotationTool: NSButton] = [:]
-    private var colorButtons: [String: NSButton] = [:]
-    private var widthButtons: [CGFloat: NSButton] = [:]
+    private var moreTools: [AnnotationTool] = []
+    private var moreButton: NSButton!
+    private var styleButton: NSButton!
     private var undoButton: NSButton!
     private var redoButton: NSButton!
     private let showSaveAndCancel: Bool
@@ -79,7 +80,6 @@ public final class ScreenshotToolbarView: NSVisualEffectView {
         }
         refreshToolHighlights()
         refreshColorHighlights()
-        refreshWidthHighlights()
     }
 
     private func persistPreferences() {
@@ -123,36 +123,19 @@ public final class ScreenshotToolbarView: NSVisualEffectView {
         ]
         for tool in orderedTools {
             let btn = makeIconButton(symbol: tool.symbolName, tooltip: tool.displayName) { [weak self] in
-                guard let self = self else { return }
-                self.selectedTool = (self.selectedTool == tool && tool != .select) ? .select : tool
-                self.refreshToolHighlights()
-                self.persistPreferences()
-                self.delegate?.toolbar(self, didSelectTool: self.selectedTool)
+                self?.activateTool(tool)
             }
             toolButtons[tool] = btn
-            mainRow.addArrangedSubview(btn)
+            if [.select, .rectangle, .arrow, .freehand, .text, .solidRedact].contains(tool) {
+                mainRow.addArrangedSubview(btn)
+            } else {
+                moreTools.append(tool)
+            }
         }
-
-        mainRow.addArrangedSubview(makeDivider())
-
-        for hex in AnnotationPalette.presetHexColors {
-            let btn = makeColorButton(hex: hex)
-            colorButtons[hex] = btn
-            mainRow.addArrangedSubview(btn)
-        }
-
-        mainRow.addArrangedSubview(makeDivider())
-
-        let widths: [(CGFloat, String, CGFloat)] = [
-            (2.0, "细", 6),
-            (3.5, "中", 9),
-            (6.0, "粗", 12),
-        ]
-        for (w, label, dotSize) in widths {
-            let btn = makeWidthButton(width: w, label: label, dotSize: dotSize)
-            widthButtons[w] = btn
-            mainRow.addArrangedSubview(btn)
-        }
+        moreButton = makeIconButton(symbol: "ellipsis.circle", tooltip: "更多标注工具") { [weak self] in self?.openTools() }
+        mainRow.addArrangedSubview(moreButton)
+        styleButton = makeIconButton(symbol: "paintpalette.fill", tooltip: "颜色和线宽") { [weak self] in self?.openStyles() }
+        mainRow.addArrangedSubview(styleButton)
 
         mainRow.addArrangedSubview(makeDivider())
 
@@ -212,7 +195,7 @@ public final class ScreenshotToolbarView: NSVisualEffectView {
             mainRow.addArrangedSubview(cancelBtn)
         }
 
-        let confirmBtn = makePrimaryButton(title: confirmTitle, tooltip: "完成 (Enter / 双击选区)") { [weak self] in
+        let confirmBtn = makePrimaryButton(title: confirmTitle, tooltip: confirmTitle == "复制" ? "复制 (Enter / ⌘C)" : "完成 (Enter)") { [weak self] in
             guard let self = self else { return }
             self.delegate?.toolbarDidConfirm(self)
         }
@@ -220,7 +203,6 @@ public final class ScreenshotToolbarView: NSVisualEffectView {
 
         refreshToolHighlights()
         refreshColorHighlights()
-        refreshWidthHighlights()
 
         let fitting = fittingSize
         setFrameSize(NSSize(width: fitting.width, height: 42))
@@ -276,59 +258,63 @@ public final class ScreenshotToolbarView: NSVisualEffectView {
         return btn
     }
 
-    private func makeColorButton(hex: String) -> NSButton {
-        let btn = ClosureButton { [weak self] in
-            guard let self = self else { return }
-            self.selectedColorHex = hex
-            self.refreshColorHighlights()
-            self.persistPreferences()
-            self.delegate?.toolbar(self, didSelectColor: hex)
+    private func openTools() {
+        let menu = NSMenu()
+        for (i, tool) in moreTools.enumerated() {
+            let item = menu.addItem(withTitle: tool.displayName, action: #selector(pickTool(_:)), keyEquivalent: "")
+            item.tag = i
+            item.target = self
+            item.state = selectedTool == tool ? .on : .off
+            item.image = toolButtons[tool]?.image
         }
-        btn.isBordered = false
-        btn.title = ""
-        btn.wantsLayer = true
-        btn.layer?.cornerRadius = 7.5
-        btn.layer?.backgroundColor = AnnotationPalette.cgColor(hex: hex)
-        btn.toolTip = hex
-        btn.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            btn.widthAnchor.constraint(equalToConstant: 15),
-            btn.heightAnchor.constraint(equalToConstant: 15),
-        ])
-        return btn
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: moreButton.bounds.maxY), in: moreButton)
     }
 
-    private func makeWidthButton(width: CGFloat, label: String, dotSize: CGFloat) -> NSButton {
-        let btn = ClosureButton { [weak self] in
-            guard let self = self else { return }
-            self.selectedLineWidth = width
-            self.refreshWidthHighlights()
-            self.persistPreferences()
-            self.delegate?.toolbar(self, didSelectLineWidth: width)
+    @objc private func pickTool(_ item: NSMenuItem) {
+        activateTool(moreTools[item.tag])
+    }
+
+    private func activateTool(_ tool: AnnotationTool) {
+        selectedTool = selectedTool == tool ? .select : tool
+        refreshToolHighlights()
+        persistPreferences()
+        delegate?.toolbar(self, didSelectTool: selectedTool)
+    }
+
+    private let widths: [CGFloat] = [2, 3.5, 6]
+    private func openStyles() {
+        let menu = NSMenu()
+        for (i, hex) in AnnotationPalette.presetHexColors.enumerated() {
+            let item = menu.addItem(withTitle: hex, action: #selector(pickStyle(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = i
+            item.state = selectedColorHex == hex ? .on : .off
+            item.image = NSImage(size: NSSize(width: 16, height: 16), flipped: false) { rect in
+                NSGraphicsContext.current?.cgContext.setFillColor(AnnotationPalette.cgColor(hex: hex))
+                NSGraphicsContext.current?.cgContext.fillEllipse(in: rect.insetBy(dx: 1, dy: 1))
+                return true
+            }
         }
-        btn.isBordered = false
-        btn.title = ""
-        btn.wantsLayer = true
-        btn.layer?.cornerRadius = 6
-        btn.toolTip = "线宽：\(label)"
-        btn.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            btn.widthAnchor.constraint(equalToConstant: 21),
-            btn.heightAnchor.constraint(equalToConstant: 24),
-        ])
-        let dot = NSView()
-        dot.wantsLayer = true
-        dot.layer?.cornerRadius = dotSize / 2
-        dot.layer?.backgroundColor = NSColor.white.cgColor
-        dot.translatesAutoresizingMaskIntoConstraints = false
-        btn.addSubview(dot)
-        NSLayoutConstraint.activate([
-            dot.widthAnchor.constraint(equalToConstant: dotSize),
-            dot.heightAnchor.constraint(equalToConstant: dotSize),
-            dot.centerXAnchor.constraint(equalTo: btn.centerXAnchor),
-            dot.centerYAnchor.constraint(equalTo: btn.centerYAnchor),
-        ])
-        return btn
+        menu.addItem(.separator())
+        for (i, title) in ["细线", "中线", "粗线"].enumerated() {
+            let item = menu.addItem(withTitle: title, action: #selector(pickStyle(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = 100 + i
+            item.state = selectedLineWidth == widths[i] ? .on : .off
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: styleButton.bounds.maxY), in: styleButton)
+    }
+
+    @objc private func pickStyle(_ item: NSMenuItem) {
+        if item.tag >= 100 {
+            selectedLineWidth = widths[item.tag - 100]
+            delegate?.toolbar(self, didSelectLineWidth: selectedLineWidth)
+        } else {
+            selectedColorHex = AnnotationPalette.presetHexColors[item.tag]
+            delegate?.toolbar(self, didSelectColor: selectedColorHex)
+        }
+        refreshColorHighlights()
+        persistPreferences()
     }
 
     private func makePrimaryButton(title: String, tooltip: String, action: @escaping () -> Void) -> NSButton {
@@ -350,6 +336,9 @@ public final class ScreenshotToolbarView: NSVisualEffectView {
     }
 
     private func refreshToolHighlights() {
+        let extra = moreTools.contains(selectedTool)
+        moreButton?.image = extra ? toolButtons[selectedTool]?.image : NSImage(systemSymbolName: "ellipsis.circle", accessibilityDescription: "更多标注工具")
+        moreButton?.layer?.backgroundColor = extra ? NSColor.systemBlue.cgColor : NSColor.clear.cgColor
         for (tool, btn) in toolButtons {
             let active = (tool == selectedTool)
             btn.layer?.backgroundColor = active
@@ -359,22 +348,10 @@ public final class ScreenshotToolbarView: NSVisualEffectView {
     }
 
     private func refreshColorHighlights() {
-        for (hex, btn) in colorButtons {
-            let active = (hex == selectedColorHex)
-            btn.layer?.borderWidth = active ? 2.2 : 0.75
-            btn.layer?.borderColor = active
-                ? NSColor.white.cgColor
-                : NSColor.white.withAlphaComponent(0.35).cgColor
-        }
-    }
-
-    private func refreshWidthHighlights() {
-        for (w, btn) in widthButtons {
-            let active = abs(w - selectedLineWidth) < 0.5
-            btn.layer?.backgroundColor = active
-                ? NSColor.white.withAlphaComponent(0.24).cgColor
-                : NSColor.clear.cgColor
-        }
+        styleButton?.contentTintColor = .white
+        styleButton?.layer?.borderWidth = 2
+        styleButton?.layer?.borderColor = AnnotationPalette.cgColor(hex: selectedColorHex)
+        styleButton?.toolTip = "颜色和线宽 · \(selectedColorHex) · \(selectedLineWidth) pt"
     }
 }
 

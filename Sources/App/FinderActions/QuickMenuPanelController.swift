@@ -78,71 +78,80 @@ public final class QuickMenuPanelController {
         let hasImages = selectedPaths.contains { ImageFileHelper.isImagePath($0) }
         let hasPDFs = selectedPaths.contains { URL(fileURLWithPath: $0).pathExtension.lowercased() == "pdf" }
 
+        let media = config.mediaActions(hasImages: hasImages, hasPDFs: hasPDFs)
         if config.enableScreenshotActions {
-            menu.addItem(makeItem("立即截屏（保存到当前目录）", symbol: "camera.viewfinder") {
+            let captureMenu = config.groupCaptureActions ? NSMenu(title: "截图与录屏") : menu
+            if config.groupCaptureActions {
+                let item = NSMenuItem(title: captureMenu.title, action: nil, keyEquivalent: "")
+                item.image = NSImage(systemSymbolName: "camera.viewfinder", accessibilityDescription: captureMenu.title)
+                item.submenu = captureMenu
+                menu.addItem(item)
+            }
+            captureMenu.addItem(makeItem("立即截屏（保存到当前目录）", symbol: "camera.viewfinder") {
                 self.runInternal(IPCPayload(action: .screenshotToFolder, targetDirectory: targetDirectory))
             })
-            menu.addItem(makeItem("滚动长截图（保存到当前目录）", symbol: "arrow.up.and.down.text.horizontal") {
+            captureMenu.addItem(makeItem("滚动长截图（保存到当前目录）", symbol: "arrow.up.and.down.text.horizontal") {
                 self.runInternal(IPCPayload(action: .scrollingCaptureToFolder, targetDirectory: targetDirectory))
             })
-            menu.addItem(makeItem("屏幕录制（保存到当前目录）", symbol: "record.circle") {
+            captureMenu.addItem(makeItem("屏幕录制（保存到当前目录）", symbol: "record.circle") {
                 self.runInternal(IPCPayload(action: .screenRecordToFolder, targetDirectory: targetDirectory))
             })
-            menu.addItem(makeItem("区域 OCR / 二维码识别", symbol: "text.viewfinder") {
+            captureMenu.addItem(makeItem("区域 OCR / 二维码识别", symbol: "text.viewfinder") {
                 ScreenshotOverlayController.shared.startCapture(mode: .ocrOnly)
             })
             if hasImages {
-                menu.addItem(makeItem("贴图置顶所选图片", symbol: "pin.fill") {
+                captureMenu.addItem(makeItem("贴图置顶所选图片", symbol: "pin.fill") {
                     self.runInternal(IPCPayload(action: .pinImages, targetDirectory: targetDirectory, selectedPaths: selectedPaths))
                 })
-                menu.addItem(makeItem("打开标注编辑", symbol: "pencil.and.outline") {
+                captureMenu.addItem(makeItem("打开标注编辑", symbol: "pencil.and.outline") {
                     self.runInternal(IPCPayload(action: .annotateImage, targetDirectory: targetDirectory, selectedPaths: selectedPaths))
                 })
-                menu.addItem(makeItem("OCR 识别所选图片", symbol: "doc.text.viewfinder") {
+                captureMenu.addItem(makeItem("OCR 识别所选图片", symbol: "doc.text.viewfinder") {
                     self.runInternal(IPCPayload(action: .ocrImage, targetDirectory: targetDirectory, selectedPaths: selectedPaths))
                 })
             }
-            if hasImages && config.enableImageTools {
-                let imgSub = NSMenu(title: "图片工具")
-                for fmt in ["png", "jpg", "heic"] {
-                    imgSub.addItem(makeItem("转为 \(fmt.uppercased())") {
-                        self.runInternal(IPCPayload(action: .convertImage, targetDirectory: targetDirectory, selectedPaths: selectedPaths, argument: fmt))
-                    })
-                }
-                imgSub.addItem(.separator())
-                for (preset, label) in [("light", "压缩图片 · 轻度 (85%)"), ("balanced", "压缩图片 · 均衡 (70%)"), ("strong", "压缩图片 · 高压缩 (50%)")] {
-                    imgSub.addItem(makeItem(label) {
-                        self.runInternal(IPCPayload(action: .compressImage, targetDirectory: targetDirectory, selectedPaths: selectedPaths, argument: preset))
-                    })
-                }
-                if config.enablePDFTools {
-                    imgSub.addItem(.separator())
-                    imgSub.addItem(makeItem("合并 / 转为 PDF 文档") {
-                        self.runInternal(IPCPayload(action: .imagesToPDF, targetDirectory: targetDirectory, selectedPaths: selectedPaths))
-                    })
-                }
-                imgSub.addItem(.separator())
-                imgSub.addItem(makeItem("生成 macOS .icns 图标") {
-                    self.runInternal(IPCPayload(action: .convertImage, targetDirectory: targetDirectory, selectedPaths: selectedPaths, argument: "icns"))
+        }
+        if media.image {
+            let imgSub = NSMenu(title: "图片工具")
+            for fmt in ["png", "jpg", "heic"] {
+                imgSub.addItem(makeItem("转为 \(fmt.uppercased())") {
+                    self.runInternal(IPCPayload(action: .convertImage, targetDirectory: targetDirectory, selectedPaths: selectedPaths, argument: fmt))
                 })
-                let imgItem = makeItem("图片工具", symbol: "photo.stack") {}
-                imgItem.submenu = imgSub
-                menu.addItem(imgItem)
             }
-            if hasPDFs && config.enablePDFTools {
-                let pdfSub = NSMenu(title: "PDF 工具")
+            imgSub.addItem(.separator())
+            for (preset, label) in [("light", "压缩图片 · 轻度 (85%)"), ("balanced", "压缩图片 · 均衡 (70%)"), ("strong", "压缩图片 · 高压缩 (50%)")] {
+                imgSub.addItem(makeItem(label) {
+                    self.runInternal(IPCPayload(action: .compressImage, targetDirectory: targetDirectory, selectedPaths: selectedPaths, argument: preset))
+                })
+            }
+            imgSub.addItem(.separator())
+            imgSub.addItem(makeItem("生成 macOS .icns 图标") {
+                self.runInternal(IPCPayload(action: .convertImage, targetDirectory: targetDirectory, selectedPaths: selectedPaths, argument: "icns"))
+            })
+            let imgItem = makeItem("图片工具", symbol: "photo.stack") {}
+            imgItem.submenu = imgSub
+            menu.addItem(imgItem)
+        }
+        if media.merge || media.extract {
+            let pdfSub = NSMenu(title: "PDF 工具")
+            if media.merge {
+                pdfSub.addItem(makeItem("合并 / 转为 PDF 文档") {
+                    self.runInternal(IPCPayload(action: .imagesToPDF, targetDirectory: targetDirectory, selectedPaths: selectedPaths))
+                })
+            }
+            if media.extract {
                 pdfSub.addItem(makeItem("PDF 转为 PNG 图片") {
                     self.runInternal(IPCPayload(action: .pdfToImages, targetDirectory: targetDirectory, selectedPaths: selectedPaths, argument: "png"))
                 })
                 pdfSub.addItem(makeItem("PDF 转为 JPG 图片") {
                     self.runInternal(IPCPayload(action: .pdfToImages, targetDirectory: targetDirectory, selectedPaths: selectedPaths, argument: "jpg"))
                 })
-                let pdfItem = makeItem("PDF 工具", symbol: "doc.text.image") {}
-                pdfItem.submenu = pdfSub
-                menu.addItem(pdfItem)
             }
-            menu.addItem(.separator())
+            let pdfItem = makeItem("PDF 工具", symbol: "doc.text.image") {}
+            pdfItem.submenu = pdfSub
+            menu.addItem(pdfItem)
         }
+        if config.enableScreenshotActions || media.image || media.merge || media.extract { menu.addItem(.separator()) }
 
         if config.enableNewFile {
             let newSub = NSMenu(title: "新建文件")

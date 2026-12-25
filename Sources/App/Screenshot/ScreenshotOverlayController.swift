@@ -142,8 +142,14 @@ public final class ScreenshotOverlayController: @unchecked Sendable {
             do {
                 let primaryHeight = ScreenCaptureEngine.primaryScreenHeight()
                 let wantsWindows = self.session.mode != .fullScreenInstant
-                async let windowInfos = wantsWindows ? ScreenCaptureEngine.visibleWindowInfos(primaryHeight: primaryHeight) : []
-                let displays = try await ScreenCaptureEngine.captureAllDisplays()
+                let windowInfos = Task { wantsWindows ? await ScreenCaptureEngine.visibleWindowInfos(primaryHeight: primaryHeight) : [] }
+                var presented: CGDirectDisplayID?
+                let displays = try await ScreenCaptureEngine.captureAllDisplays(onlyUnderPointer: !wantsWindows) { display in
+                    let infos = await windowInfos.value
+                    guard self.session.isCurrent(sessionID: sid), presented == nil else { return }
+                    presented = display.displayID
+                    self.presentOverlays(sessionID: sid, displays: [display], windowRects: infos.map(\.appKitRect), windowInfos: infos)
+                }
                 guard self.session.isCurrent(sessionID: sid) else { return }
 
                 if self.session.mode == .fullScreenInstant {
@@ -153,10 +159,16 @@ public final class ScreenshotOverlayController: @unchecked Sendable {
                     return
                 }
 
-                let resolvedInfos = await windowInfos
-                self.presentOverlays(sessionID: sid, displays: displays, windowRects: resolvedInfos.map(\.appKitRect), windowInfos: resolvedInfos)
+                let resolvedInfos = await windowInfos.value
+                self.presentOverlays(sessionID: sid, displays: displays.filter { $0.displayID != presented },
+                                     windowRects: resolvedInfos.map(\.appKitRect), windowInfos: resolvedInfos,
+                                     appending: presented != nil)
             } catch {
                 guard self.session.isCurrent(sessionID: sid) else { return }
+                if !self.windows.isEmpty {
+                    ToastHUD.show("其他显示器捕获失败，当前选区仍可使用")
+                    return
+                }
                 self.endCaptureSession(sessionID: sid)
                 if case ScreenCaptureError.permissionDenied = error {
                     self.showPermissionAlert()
@@ -180,9 +192,9 @@ public final class ScreenshotOverlayController: @unchecked Sendable {
         ScreenshotDeliveryService.shared.deliver(image: display.image, intent: intent)
     }
 
-    private func presentOverlays(sessionID sid: UInt64, displays: [CapturedDisplay], windowRects: [CGRect], windowInfos: [CapturedWindowInfo] = []) {
+    private func presentOverlays(sessionID sid: UInt64, displays: [CapturedDisplay], windowRects: [CGRect], windowInfos: [CapturedWindowInfo] = [], appending: Bool = false) {
         guard session.isCurrent(sessionID: sid) else { return }
-        clearOverlayWindows()
+        if !appending { clearOverlayWindows() }
 
         let mode = session.mode
         let saveDir = session.saveDirectory
@@ -225,6 +237,7 @@ public final class ScreenshotOverlayController: @unchecked Sendable {
             window.orderFrontRegardless()
         }
 
+        guard !appending else { return }
         let mouseLoc = NSEvent.mouseLocation
         if let active = windows.first(where: { $0.frame.contains(mouseLoc) }) ?? windows.first {
             NSApp.activate(ignoringOtherApps: true)
@@ -296,6 +309,9 @@ final class OverlayWindow: NSWindow {
         saveDirectory: URL?,
         mode: ScreenshotCompletionMode,
         hintBanner: String? = nil,
+        deliver: @escaping (CGImage, ScreenshotDeliveryIntent, CGRect) -> Void = { image, intent, rect in
+            ScreenshotDeliveryService.shared.deliver(image: image, intent: intent, near: rect)
+        },
         onRegionSelected: @escaping (CapturedDisplay, CGRect) -> Void,
         onFinish: @escaping (CGRect?) -> Void
     ) {
@@ -309,6 +325,7 @@ final class OverlayWindow: NSWindow {
             saveDirectory: saveDirectory,
             mode: mode,
             hintBanner: hintBanner,
+            deliver: deliver,
             onRegionSelected: onRegionSelected,
             onFinish: onFinish
         )
@@ -349,6 +366,8 @@ final class OverlayWindow: NSWindow {
     }
 
     override func sendEvent(_ event: NSEvent) {
+        // The toolbar can own keyboard focus after a click.
+        if event.type == .keyDown, !(firstResponder is NSText), overlayView.handleReturn(event) { return }
         if event.type == .keyDown && event.keyCode == 48 && !overlayView.isEditingTextInput && overlayView.handleTabKey(reverse: event.modifierFlags.contains(.shift)) {
             return
         }
@@ -387,6 +406,7 @@ private final class OverlayCanvasView: NSView {
     private let mode: ScreenshotCompletionMode
     private let hintBanner: String?
     private let onRegionSelected: (CapturedDisplay, CGRect) -> Void
+    private let deliver: (CGImage, ScreenshotDeliveryIntent, CGRect) -> Void
     private let onFinish: (CGRect?) -> Void
 
     private let document = AnnotationDocument()
@@ -484,9 +504,11 @@ private final class OverlayCanvasView: NSView {
         saveDirectory: URL?,
         mode: ScreenshotCompletionMode,
         hintBanner: String?,
+        deliver: @escaping (CGImage, ScreenshotDeliveryIntent, CGRect) -> Void,
         onRegionSelected: @escaping (CapturedDisplay, CGRect) -> Void,
         onFinish: @escaping (CGRect?) -> Void
     ) {
+        self.deliver = deliver
         self.sessionID = sessionID
         self.display = display
         self.windowRects = ScreenCaptureEngine.localWindowRects(windowRects, screen: display.screenFrame)
@@ -639,7 +661,7 @@ private final class OverlayCanvasView: NSView {
         let ratioTag = (aspectPreset == .free) ? "" : " · \(aspectPreset.rawValue)"
         let hintTag: String
         if showHint {
-            let hint = selectedWindowInfo == nil ? "双击完成 · S 长截图 · 方向键微调" : "独立窗口 · 双击完成"
+            let hint = selectedWindowInfo == nil ? "回车或双击完成 · S 长截图 · 方向键微调" : "独立窗口 · 回车或双击完成"
             hintTag = "  " + (awaitingWindow ? "正在载入选中窗口…" : scrollHint ?? hint)
         } else if isTabPenetrating, let info = hoveredWindowInfo, !info.appName.isEmpty {
             let state = windowImageCache[info.windowID] != nil ? "穿透预览" :
@@ -800,6 +822,8 @@ private final class OverlayCanvasView: NSView {
         scrollHint = nil
         commitInlineTextIfNeeded()
         dismissDimensionEditor()
+        if window?.isVisible == true { window?.makeKey() }
+        window?.makeFirstResponder(self)
         let pt = convert(event.locationInWindow, from: nil)
         mouseLocation = pt
 
@@ -1017,7 +1041,22 @@ private final class OverlayCanvasView: NSView {
 
     // MARK: - Keyboard Shortcuts
 
+    private var confirmWhenLoaded = false
+
+    func handleReturn(_ event: NSEvent) -> Bool {
+        guard event.keyCode == 36 || event.keyCode == 76,
+              mode == .interactive, !isEditingTextInput, !isClosed,
+              event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+              selectionRect != nil, case .none = dragMode else { return false }
+        if !event.isARepeat {
+            if awaitingWindow { confirmWhenLoaded = true }
+            else { toolbarDidConfirm(toolbar) }
+        }
+        return true
+    }
+
     override func keyDown(with event: NSEvent) {
+        if handleReturn(event) { return }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
 
@@ -1047,14 +1086,6 @@ private final class OverlayCanvasView: NSView {
                 return
             }
             onFinish(nil)
-            return
-        }
-
-        if event.keyCode == 36 || event.keyCode == 76 { // Return / Enter
-            if selectionRect != nil {
-                let intent: ScreenshotDeliveryIntent = saveDirectory.map { .finderFolderOverride($0) } ?? .defaultComplete
-                deliverAndFinish(intent: intent)
-            }
             return
         }
 
@@ -1332,6 +1363,8 @@ private final class OverlayCanvasView: NSView {
             self.needsDisplay = true
             // The click may have arrived while the Tab preview was still in flight.
             guard self.selectedWindowInfo?.windowID == id else { return }
+            let confirm = self.confirmWhenLoaded
+            self.confirmWhenLoaded = false
             guard let image else {
                 self.selectionRect = nil
                 ToastHUD.show("无法读取选中窗口，请重新选择", duration: 2)
@@ -1339,6 +1372,7 @@ private final class OverlayCanvasView: NSView {
             }
             self.selectedWindowImage = image
             if self.mode == .ocrOnly { self.performOCRAndFinish() }
+            else if confirm { self.toolbarDidConfirm(self.toolbar) }
             else { self.showAndPositionToolbar() }
         }
     }
@@ -1646,11 +1680,11 @@ private final class OverlayCanvasView: NSView {
             )
             let fallbackImg = selectedWindowImage
             onFinish(globalRect)
-            Task { @MainActor in
+            Task { @MainActor [deliver] in
                 if let shadowImg = try? await ScreenCaptureEngine.captureIndependentWindow(windowID: info.windowID, includeShadow: true) {
-                    ScreenshotDeliveryService.shared.deliver(image: shadowImg, intent: intent, near: globalRect)
+                    deliver(shadowImg, intent, globalRect)
                 } else if let fallbackImg = fallbackImg {
-                    ScreenshotDeliveryService.shared.deliver(image: fallbackImg, intent: intent, near: globalRect)
+                    deliver(fallbackImg, intent, globalRect)
                 }
             }
             return
@@ -1659,7 +1693,7 @@ private final class OverlayCanvasView: NSView {
         let img = result.image
         let globalRect = result.globalRect
         onFinish(globalRect)
-        ScreenshotDeliveryService.shared.deliver(image: img, intent: intent, near: globalRect)
+        deliver(img, intent, globalRect)
     }
 
     private func performOCRAndFinish() {

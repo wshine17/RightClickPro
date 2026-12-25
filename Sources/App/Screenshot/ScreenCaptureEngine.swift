@@ -203,7 +203,10 @@ public enum ScreenCaptureEngine {
     }
 
     @MainActor
-    public static func captureAllDisplays() async throws -> [CapturedDisplay] {
+    public static func captureAllDisplays(
+        onlyUnderPointer: Bool = false,
+        onPointerDisplay: (@MainActor (CapturedDisplay) async -> Void)? = nil
+    ) async throws -> [CapturedDisplay] {
         installScreenChangeObserverIfNeeded()
         guard hasScreenRecordingPermission() else {
             cachedFilters = nil
@@ -212,9 +215,13 @@ public enum ScreenCaptureEngine {
         }
         let screens = currentScreens()
         guard !screens.isEmpty else { throw ScreenCaptureError.noDisplaysFound }
+        let pointer = NSEvent.mouseLocation
+        let target = screens.first(where: { $0.frame.contains(pointer) }) ?? screens[0]
+        let requested = onlyUnderPointer ? [target] : screens
+        let early = requested.count > 1 ? onPointerDisplay : nil
         if let cached = cachedFilters, cached.screens == screens,
            cached.until > ProcessInfo.processInfo.systemUptime {
-            do { return try await capture(screens, filters: cached.items) }
+            do { return try await capture(requested, filters: cached.items, target: target.id, early: early) }
             catch { cachedFilters = nil }
         }
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
@@ -223,12 +230,13 @@ public enum ScreenCaptureEngine {
         for screen in content.displays {
             filters[screen.displayID] = SCContentFilter(display: screen, excludingApplications: own, exceptingWindows: [])
         }
-        let result = try await capture(screens, filters: filters)
+        let result = try await capture(requested, filters: filters, target: target.id, early: early)
         cachedFilters = (screens, ProcessInfo.processInfo.systemUptime + 12, filters)
         return result
     }
 
-    private static func capture(_ screens: [Screen], filters: [CGDirectDisplayID: SCContentFilter]) async throws -> [CapturedDisplay] {
+    private static func capture(_ screens: [Screen], filters: [CGDirectDisplayID: SCContentFilter],
+                                target: CGDirectDisplayID, early: (@MainActor (CapturedDisplay) async -> Void)?) async throws -> [CapturedDisplay] {
         try await withThrowingTaskGroup(of: CapturedDisplay.self) { group in
             for screen in screens {
                 guard let filter = filters[screen.id] else { continue }
@@ -246,7 +254,10 @@ public enum ScreenCaptureEngine {
                 }
             }
             var results: [CapturedDisplay] = []
-            for try await display in group { results.append(display) }
+            for try await display in group {
+                results.append(display)
+                if display.displayID == target { await early?(display) }
+            }
             guard !results.isEmpty else { throw ScreenCaptureError.noDisplaysFound }
             return screens.compactMap { screen in results.first { $0.displayID == screen.id } }
         }
@@ -396,13 +407,22 @@ public enum ScreenCaptureEngine {
     }
 
     public static func copyImageToPasteboard(_ cgImage: CGImage, pasteboard: NSPasteboard = .general) -> Bool {
+        guard let data = encodedPNG(cgImage) else { return false }
+        return publishPNG(data, to: pasteboard)
+    }
+
+    static func encodedPNG(_ cgImage: CGImage) -> Data? {
         let pngBuffer = NSMutableData()
-        guard let dest = CGImageDestinationCreateWithData(pngBuffer, "public.png" as CFString, 1, nil) else { return false }
+        guard let dest = CGImageDestinationCreateWithData(pngBuffer, "public.png" as CFString, 1, nil) else { return nil }
         CGImageDestinationAddImage(dest, cgImage, nil)
-        guard CGImageDestinationFinalize(dest) else { return false }
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return pngBuffer as Data
+    }
+
+    static func publishPNG(_ data: Data, to pasteboard: NSPasteboard) -> Bool {
         // Do not clear the previous pasteboard until a complete payload is ready.
         let item = NSPasteboardItem()
-        guard item.setData(pngBuffer as Data, forType: .png) else { return false }
+        guard item.setData(data, forType: .png) else { return false }
         pasteboard.clearContents()
         return pasteboard.writeObjects([item])
     }

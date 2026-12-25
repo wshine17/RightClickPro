@@ -10,6 +10,8 @@ public final class ScrollingCaptureController: @unchecked Sendable {
     private var sessionID: UInt64 = 0
     private var isActive = false
     private var isAutoScrolling = false
+    private var upward = false
+    private var directionHint: String { upward ? "向上滚动，保持前后画面重叠" : "向下滚动，保持前后画面重叠" }
     private var isSampling = false
 
     private var cachedFilter: SCContentFilter?
@@ -31,7 +33,7 @@ public final class ScrollingCaptureController: @unchecked Sendable {
 
     private init() {}
 
-    public func startScrollingCapture(saveDirectory: URL? = nil) {
+    public func startScrollingCapture(saveDirectory: URL? = nil, upward: Bool = false) {
         guard !isActive else {
             ToastHUD.show("滚动长截图正在进行中")
             return
@@ -39,7 +41,7 @@ public final class ScrollingCaptureController: @unchecked Sendable {
         ScreenshotOverlayController.shared.startRegionSelection(
             hint: "框选滚动正文，固定侧栏可自动裁去 · F 全屏 · Esc 取消"
         ) { [weak self] display, localRect in
-            self?.startFromSelection(display: display, localRect: localRect, saveDirectory: saveDirectory)
+            self?.startFromSelection(display: display, localRect: localRect, saveDirectory: saveDirectory, upward: upward)
         }
     }
 
@@ -50,7 +52,7 @@ public final class ScrollingCaptureController: @unchecked Sendable {
         return pixels.width >= 16 && pixels.height >= 48
     }
 
-    func startFromSelection(display: CapturedDisplay, localRect: CGRect, saveDirectory: URL?) {
+    func startFromSelection(display: CapturedDisplay, localRect: CGRect, saveDirectory: URL?, upward: Bool = false) {
         guard canStart else { ToastHUD.show("已有长截图正在进行"); return }
         let pixels = CoordinateMath.appKitLocalToPixelCrop(localRect, screenSize: display.screenFrame.size, scale: display.scale)
         guard Self.canCapture(localRect, on: display), let seed = display.image.cropping(to: pixels) else {
@@ -68,7 +70,11 @@ public final class ScrollingCaptureController: @unchecked Sendable {
         unalignedTicks = 0
         sessionID &+= 1
         let mySession = sessionID
-        stitchQueue.async { self.stitcher.reset() }
+        self.upward = upward
+        stitchQueue.async {
+            self.stitcher.reset()
+            self.stitcher.setUpward(upward)
+        }
         isActive = true
         isAutoScrolling = false
         unchangedTicks = 0
@@ -91,7 +97,8 @@ public final class ScrollingCaptureController: @unchecked Sendable {
         borderWindow = border
 
         let panel = ScrollControlPanelWindow(
-            near: globalRect,
+            near: globalRect, upward: upward,
+            onDirection: { [weak self] up in self?.changeDirection(up) },
             onToggleAutoScroll: { [weak self] in self?.toggleAutoScroll() },
             onResume: { [weak self] in self?.resumeSampling() },
             onUndo: { [weak self] in self?.undoLastStitch() },
@@ -137,7 +144,7 @@ public final class ScrollingCaptureController: @unchecked Sendable {
         unalignedTicks = 0
         unchangedTicks = 0
         panelWindow?.setPaused(false)
-        panelWindow?.updateHint("向下滚动，保持前后画面重叠")
+        panelWindow?.updateHint(directionHint)
         stopSamplingTimer()
         let id = sessionID
         captureTimer = Timer.scheduledTimer(withTimeInterval: 0.10, repeats: true) { [weak self] _ in
@@ -191,10 +198,10 @@ public final class ScrollingCaptureController: @unchecked Sendable {
                     self.unalignedTicks = 0
                     self.failedSamples = 0
                     self.panelWindow?.updateStatus(width: w, columns: columns, height: h, frames: count, preview: preview,
-                        hint: "向下滚动，保持前后画面重叠", canUndo: canUndo)
+                        hint: self.directionHint, canUndo: canUndo)
                 case .noMovement:
                     self.failedSamples = 0
-                    if self.unalignedTicks > 0 { self.panelWindow?.updateHint("已回到接缝，可继续向下滚动") }
+                    if self.unalignedTicks > 0 { self.panelWindow?.updateHint(self.upward ? "已对齐，可继续向上滚动" : "已对齐，可继续向下滚动") }
                     self.unalignedTicks = 0
                     self.unchangedTicks += 1
                     if self.isAutoScrolling && self.unchangedTicks >= 15 {
@@ -212,7 +219,7 @@ public final class ScrollingCaptureController: @unchecked Sendable {
                         self.sampleFrame()
                     } else if self.unalignedTicks >= 3 {
                         self.stopAutoScroll()
-                        self.panelWindow?.updateHint("未对齐，请向上回滚再慢慢下滚")
+                        self.panelWindow?.updateHint(self.upward ? "未对齐，请下滚后慢慢上滚" : "未对齐，请上滚后慢慢下滚")
                     }
                     return
                 case .maxHeightReached: break
@@ -257,6 +264,21 @@ public final class ScrollingCaptureController: @unchecked Sendable {
         }
     }
 
+    private func changeDirection(_ up: Bool) {
+        guard isActive, !finishRequested else { return }
+        stopAutoScroll()
+        let id = sessionID
+        stitchQueue.async {
+            let accepted = self.stitcher.setUpward(up)
+            DispatchQueue.main.async {
+                guard self.isActive, self.sessionID == id else { return }
+                if accepted { self.upward = up }
+                self.panelWindow?.reflectDirection(self.upward)
+                self.panelWindow?.updateHint(accepted ? self.directionHint : "已有拼接，请重置后换方向")
+            }
+        }
+    }
+
     private func toggleAutoScroll() {
         guard isActive, !paused, !finishRequested, cachedFilter != nil else { return }
         if isAutoScrolling { stopAutoScroll(); return }
@@ -280,7 +302,7 @@ public final class ScrollingCaptureController: @unchecked Sendable {
             y: ScreenCaptureEngine.primaryScreenHeight() - activeDisplayFrame.minY - activeLocalRect.midY)
         let distance = Int32(max(1, min(160, activeLocalRect.height * 0.22)))
         if let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
-                               wheel1: -distance, wheel2: 0, wheel3: 0) {
+                               wheel1: upward ? distance : -distance, wheel2: 0, wheel3: 0) {
             event.location = center
             event.post(tap: .cghidEventTap)
         }
@@ -380,6 +402,12 @@ private final class ScrollRegionBorderWindow: NSWindow {
 }
 
 private final class ScrollControlPanelWindow: NSPanel {
+    private let direction = NSSegmentedControl(labels: ["↓ 向下", "↑ 向上"], trackingMode: .selectOne, target: nil, action: nil)
+    private let onDirection: (Bool) -> Void
+
+    func reflectDirection(_ up: Bool) { direction.selectedSegment = up ? 1 : 0 }
+    @objc private func pickedDirection() { onDirection(direction.selectedSegment == 1) }
+
     private let trimButton = NSButton(checkboxWithTitle: "自动裁去侧栏和滚动条", target: nil, action: nil)
     var trimSidebar: Bool { trimButton.state == .on }
     private var previewData: (image: CGImage, width: Int, columns: Range<Int>, height: Int, count: Int)?
@@ -391,7 +419,8 @@ private final class ScrollControlPanelWindow: NSPanel {
     private let resumeButton: NSButton
 
     init(
-        near targetRect: CGRect,
+        near targetRect: CGRect, upward: Bool,
+        onDirection: @escaping (Bool) -> Void,
         onToggleAutoScroll: @escaping () -> Void,
         onResume: @escaping () -> Void,
         onUndo: @escaping () -> Void,
@@ -400,7 +429,8 @@ private final class ScrollControlPanelWindow: NSPanel {
         onCancel: @escaping () -> Void
     ) {
         let width: CGFloat = 220
-        let height: CGFloat = 396
+        self.onDirection = onDirection
+        let height: CGFloat = 432
         let shadowPad: CGFloat = 18
         let screenFrame = NSScreen.screens.first(where: { $0.frame.intersects(targetRect) })?.visibleFrame
             ?? NSScreen.main?.visibleFrame
@@ -519,7 +549,11 @@ private final class ScrollControlPanelWindow: NSPanel {
         trimButton.target = self
         trimButton.action = #selector(refreshPreview)
         trimButton.toolTip = "裁去检测到的固定侧栏或滚动条，取消勾选可保留完整选区"
-        let root = NSStackView(views: [titleLabel, statsLabel, hintLabel, previewView, trimButton, autoScrollButton, auxRow, bottomBtnRow])
+        direction.target = self
+        direction.action = #selector(pickedDirection)
+        direction.toolTip = "拼接前选择方向，已有内容时先重置"
+        reflectDirection(upward)
+        let root = NSStackView(views: [titleLabel, direction, statsLabel, hintLabel, previewView, trimButton, autoScrollButton, auxRow, bottomBtnRow])
         root.orientation = .vertical
         root.alignment = .leading
         root.spacing = 6
@@ -532,6 +566,7 @@ private final class ScrollControlPanelWindow: NSPanel {
             shadowPadding: shadowPad
         )
         NSLayoutConstraint.activate([
+            direction.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -24),
             previewView.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -24),
             previewView.heightAnchor.constraint(greaterThanOrEqualToConstant: 160),
             autoScrollButton.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -24),
@@ -543,6 +578,7 @@ private final class ScrollControlPanelWindow: NSPanel {
     }
 
     func updateStatus(width: Int, columns: Range<Int>, height: Int, frames: Int, preview: CGImage?, hint: String, canUndo: Bool) {
+        direction.isEnabled = frames <= 1
         hintLabel.stringValue = hint
         undoButton.isEnabled = canUndo
         undoButton.alphaValue = canUndo ? 1.0 : 0.45
@@ -565,6 +601,7 @@ private final class ScrollControlPanelWindow: NSPanel {
     }
 
     func clearPreview() {
+        direction.isEnabled = true
         statsLabel.stringValue = "准备中…"
         previewData = nil
         trimButton.title = "自动裁去侧栏和滚动条"

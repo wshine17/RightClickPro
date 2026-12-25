@@ -22,7 +22,29 @@ public final class ScreenshotHistoryStore: @unchecked Sendable {
     private let indexURL: URL
     private let fm = FileManager.default
     private let queue = DispatchQueue(label: "com.local.RightClickPro.history")
-    private var entries: [ScreenshotHistoryItem] = []
+    private let snapshotLock = NSLock()
+    private var recent: [ScreenshotHistoryItem] = []
+    var menuSnapshot: [ScreenshotHistoryItem] {
+        snapshotLock.lock()
+        defer { snapshotLock.unlock() }
+        return recent
+    }
+    private var entries: [ScreenshotHistoryItem] = [] {
+        didSet {
+            snapshotLock.lock()
+            recent = Array(entries.prefix(8))
+            snapshotLock.unlock()
+        }
+    }
+    private var lastMenuRefresh: TimeInterval = -.infinity
+    func refreshForMenu(config: ScreenshotConfig) {
+        queue.async {
+            let now = ProcessInfo.processInfo.systemUptime
+            guard now - self.lastMenuRefresh > 30 else { return }
+            self.lastMenuRefresh = now
+            self.loadLocked(config: config)
+        }
+    }
     public var items: [ScreenshotHistoryItem] { queue.sync { entries } }
 
     public init(directory: URL = AppConfigStore.historyDirectoryURL()) {
@@ -32,12 +54,14 @@ public final class ScreenshotHistoryStore: @unchecked Sendable {
     }
 
     public func load(config: ScreenshotConfig? = nil) {
-        queue.sync {
-            guard reconcileLocked(), let config, config.recordsHistory, !entries.isEmpty else { return }
-            let count = entries.count
-            pruneLocked(maxCount: config.maxHistoryCount, retentionDays: config.historyRetentionDays)
-            if count != entries.count { saveLocked() }
-        }
+        queue.sync { loadLocked(config: config) }
+    }
+
+    private func loadLocked(config: ScreenshotConfig?) {
+        guard reconcileLocked(), let config, config.recordsHistory, !entries.isEmpty else { return }
+        let count = entries.count
+        pruneLocked(maxCount: config.maxHistoryCount, retentionDays: config.historyRetentionDays)
+        if count != entries.count { saveLocked() }
     }
 
     // A crash between the PNG and index writes must not leave invisible copies.

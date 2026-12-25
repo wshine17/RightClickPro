@@ -163,8 +163,7 @@ public final class ImageAnnotatorWindowController: NSWindowController {
         canvas.onCancel = { [weak self] in self?.close() }
         canvas.onCopy = { [weak self] in
             guard let self = self, let img = self.renderOutputStrict() else { return }
-            let copied = ScreenCaptureEngine.copyImageToPasteboard(img)
-            ToastHUD.show(copied ? "已复制标注图片" : "复制失败，请重试或另存为")
+            ScreenshotDeliveryService.shared.copyWithFeedback(img, success: "已复制标注图片")
         }
         canvas.onSave = { [weak self] in
             guard let self = self, let img = self.renderOutputStrict() else { return }
@@ -173,8 +172,8 @@ public final class ImageAnnotatorWindowController: NSWindowController {
         canvas.onZoomIn = { [weak self] in self?.adjustZoom(by: 0.25) }
         canvas.onZoomOut = { [weak self] in self?.adjustZoom(by: -0.25) }
         canvas.onZoomReset = { [weak self] in self?.resetZoomToFit() }
+        window.minSize = NSSize(width: toolbar.fittingSize.width + 24, height: minH)
         if reviewCompletion != nil {
-            window.minSize = NSSize(width: max(minW, toolbar.fittingSize.width + 24), height: minH)
             canvas.onConfirm = { [weak self] in self?.confirmReview() }
             container.layoutSubtreeIfNeeded()
             let fitWidth = max(1, scrollView.contentSize.width - 16) / CGFloat(baseImage.width)
@@ -183,6 +182,7 @@ public final class ImageAnnotatorWindowController: NSWindowController {
             canvas.scroll(NSPoint(x: 0, y: max(0,canvas.bounds.height - scrollView.contentSize.height)))
             window.makeFirstResponder(canvas)
         } else {
+            canvas.onConfirm = canvas.onCopy
             resetZoomToFit()
             window.makeFirstResponder(canvas)
         }
@@ -303,8 +303,7 @@ extension ImageAnnotatorWindowController: ScreenshotToolbarDelegate {
     public func toolbarDidConfirm(_ toolbar: ScreenshotToolbarView) {
         if reviewCompletion != nil { confirmReview(); return }
         guard let img = renderOutputStrict() else { return }
-        let copied = ScreenCaptureEngine.copyImageToPasteboard(img)
-        ToastHUD.show(copied ? "已复制标注图片" : "复制失败，请重试或另存为")
+        ScreenshotDeliveryService.shared.copyWithFeedback(img, success: "已复制标注图片")
     }
 }
 

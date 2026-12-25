@@ -55,38 +55,48 @@ public class FinderSyncPrincipal: FIFinderSync {
         let hasPDFSelection = contextSelectedPaths.contains { URL(fileURLWithPath: $0).pathExtension.lowercased() == "pdf" }
 
         // NOTE: Do NOT add NSMenuItem separator items inside FinderSync XPC menus — macOS 15 renders them as blank clickable rows.
+        let media = config.mediaActions(hasImages: hasImageSelection, hasPDFs: hasPDFSelection)
         if config.enableScreenshotActions {
-            menu.addItem(makeActionItem("立即截屏（保存到此目录）", symbol: "camera.viewfinder", action: .screenshotToFolder))
-            menu.addItem(makeActionItem("滚动长截图（保存到此目录）", symbol: "arrow.up.and.down.text.horizontal", action: .scrollingCaptureToFolder))
-            menu.addItem(makeActionItem("屏幕录制（保存到此目录）", symbol: "record.circle", action: .screenRecordToFolder))
-            if hasImageSelection {
-                menu.addItem(makeActionItem("贴图置顶", symbol: "pin.fill", action: .pinImages))
-                menu.addItem(makeActionItem("打开标注编辑", symbol: "pencil.and.outline", action: .annotateImage))
-                menu.addItem(makeActionItem("OCR 识别文字 / 二维码", symbol: "text.viewfinder", action: .ocrImage))
+            let captureMenu = config.groupCaptureActions ? NSMenu(title: "截图与录屏") : menu
+            if config.groupCaptureActions {
+                let item = NSMenuItem(title: captureMenu.title, action: nil, keyEquivalent: "")
+                item.image = NSImage(systemSymbolName: "camera.viewfinder", accessibilityDescription: captureMenu.title)
+                item.submenu = captureMenu
+                menu.addItem(item)
             }
-            if hasImageSelection && config.enableImageTools {
-                let imgSub = NSMenu(title: "图片工具")
-                imgSub.addItem(makeActionItem("转为 PNG", symbol: "photo", action: .convertImage, argument: "png"))
-                imgSub.addItem(makeActionItem("转为 JPG", symbol: "photo", action: .convertImage, argument: "jpg"))
-                imgSub.addItem(makeActionItem("转为 HEIC", symbol: "photo", action: .convertImage, argument: "heic"))
-                imgSub.addItem(makeActionItem("压缩图片 · 轻度 (85%)", symbol: "arrow.down.right.and.arrow.up.left", action: .compressImage, argument: "light"))
-                imgSub.addItem(makeActionItem("压缩图片 · 均衡 (70%)", symbol: "arrow.down.right.and.arrow.up.left", action: .compressImage, argument: "balanced"))
-                imgSub.addItem(makeActionItem("压缩图片 · 高压缩 (50%)", symbol: "arrow.down.right.and.arrow.up.left", action: .compressImage, argument: "strong"))
-                if config.enablePDFTools {
-                    imgSub.addItem(makeActionItem("合并 / 转为 PDF 文档", symbol: "doc.richtext", action: .imagesToPDF))
-                }
-                imgSub.addItem(makeActionItem("生成 macOS .icns 图标", symbol: "app.badge", action: .convertImage, argument: "icns"))
-                let imgItem = NSMenuItem(title: "图片工具", action: nil, keyEquivalent: "")
-                imgItem.image = NSImage(systemSymbolName: "photo.stack", accessibilityDescription: "图片工具")
-                imgItem.submenu = imgSub
-                menu.addItem(imgItem)
+            captureMenu.addItem(makeActionItem("立即截屏（保存到此目录）", symbol: "camera.viewfinder", action: .screenshotToFolder))
+            captureMenu.addItem(makeActionItem("滚动长截图（保存到此目录）", symbol: "arrow.up.and.down.text.horizontal", action: .scrollingCaptureToFolder))
+            captureMenu.addItem(makeActionItem("屏幕录制（保存到此目录）", symbol: "record.circle", action: .screenRecordToFolder))
+            if hasImageSelection {
+                captureMenu.addItem(makeActionItem("贴图置顶", symbol: "pin.fill", action: .pinImages))
+                captureMenu.addItem(makeActionItem("打开标注编辑", symbol: "pencil.and.outline", action: .annotateImage))
+                captureMenu.addItem(makeActionItem("OCR 识别文字 / 二维码", symbol: "text.viewfinder", action: .ocrImage))
             }
         }
+        if media.image {
+            let imgSub = NSMenu(title: "图片工具")
+            imgSub.addItem(makeActionItem("转为 PNG", symbol: "photo", action: .convertImage, argument: "png"))
+            imgSub.addItem(makeActionItem("转为 JPG", symbol: "photo", action: .convertImage, argument: "jpg"))
+            imgSub.addItem(makeActionItem("转为 HEIC", symbol: "photo", action: .convertImage, argument: "heic"))
+            imgSub.addItem(makeActionItem("压缩图片 · 轻度 (85%)", symbol: "arrow.down.right.and.arrow.up.left", action: .compressImage, argument: "light"))
+            imgSub.addItem(makeActionItem("压缩图片 · 均衡 (70%)", symbol: "arrow.down.right.and.arrow.up.left", action: .compressImage, argument: "balanced"))
+            imgSub.addItem(makeActionItem("压缩图片 · 高压缩 (50%)", symbol: "arrow.down.right.and.arrow.up.left", action: .compressImage, argument: "strong"))
 
-        if hasPDFSelection && config.enablePDFTools {
+            imgSub.addItem(makeActionItem("生成 macOS .icns 图标", symbol: "app.badge", action: .convertImage, argument: "icns"))
+            let imgItem = NSMenuItem(title: "图片工具", action: nil, keyEquivalent: "")
+            imgItem.image = NSImage(systemSymbolName: "photo.stack", accessibilityDescription: "图片工具")
+            imgItem.submenu = imgSub
+            menu.addItem(imgItem)
+        }
+        if media.merge || media.extract {
             let pdfSub = NSMenu(title: "PDF 工具")
-            pdfSub.addItem(makeActionItem("PDF 转为 PNG 图片", symbol: "photo.on.rectangle", action: .pdfToImages, argument: "png"))
-            pdfSub.addItem(makeActionItem("PDF 转为 JPG 图片", symbol: "photo.on.rectangle", action: .pdfToImages, argument: "jpg"))
+            if media.merge {
+                pdfSub.addItem(makeActionItem("合并 / 转为 PDF 文档", symbol: "doc.richtext", action: .imagesToPDF))
+            }
+            if media.extract {
+                pdfSub.addItem(makeActionItem("PDF 转为 PNG 图片", symbol: "photo.on.rectangle", action: .pdfToImages, argument: "png"))
+                pdfSub.addItem(makeActionItem("PDF 转为 JPG 图片", symbol: "photo.on.rectangle", action: .pdfToImages, argument: "jpg"))
+            }
             let pdfItem = NSMenuItem(title: "PDF 工具", action: nil, keyEquivalent: "")
             pdfItem.image = NSImage(systemSymbolName: "doc.text.image", accessibilityDescription: "PDF 工具")
             pdfItem.submenu = pdfSub

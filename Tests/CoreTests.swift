@@ -644,6 +644,53 @@ func runAllTests() async throws {
     qaStack.clearAll()
     assertEqual(qaStack.entries.count, 0, "QuickAccessStackModel clears all")
 
+    let legacyPreview = try JSONDecoder().decode(ScreenshotConfig.self, from: Data("{}".utf8))
+    assertEqual(legacyPreview.quickAccessTimeout, 60, "Old preferences default to one minute")
+    let previewStart = Date(timeIntervalSince1970: 100)
+    for seconds in ScreenshotConfig.previewTimeouts {
+        let data = try JSONEncoder().encode(ScreenshotConfig(quickAccessTimeout: seconds))
+        let restored = try JSONDecoder().decode(ScreenshotConfig.self, from: data)
+        assertEqual(restored.quickAccessTimeout, seconds, "Preview preference persists \(seconds)")
+        var previews = QuickAccessStackModel()
+        let a = QuickAccessEntry(image: sampleImg, capturedAt: previewStart)
+        let b = QuickAccessEntry(image: sampleImg, capturedAt: previewStart.addingTimeInterval(2))
+        previews.push(a, maxItems: 5)
+        previews.push(b, maxItems: 5)
+        if seconds == 0 {
+            previews.expire(timeout: 0, now: .distantFuture)
+            assertTrue(previews.entries.count == 2 && previews.nextExpiry(timeout: 0) == nil, "Never disables timer")
+            continue
+        }
+        let deadline = previewStart.addingTimeInterval(Double(seconds))
+        assertEqual(previews.nextExpiry(timeout: seconds), deadline, "New preview does not reset older deadline")
+        previews.touch(a.id, now: previewStart.addingTimeInterval(6))
+        previews.expire(timeout: seconds, now: deadline.addingTimeInterval(2))
+        assertEqual(previews.entries.map(\.id), [a.id], "Interaction extends just one preview")
+        previews.expire(timeout: seconds, now: deadline.addingTimeInterval(6))
+        assertTrue(previews.nextExpiry(timeout: seconds) == nil, "Idle stack expires completely")
+    }
+
+    assertTrue(!legacyPreview.recordingHighlightClicks, "Previous recordings keep click markers off")
+    let chosenURL = FileManager.default.temporaryDirectory.appendingPathComponent("chosen.png")
+    qaStack.push(e1,maxItems:5)
+    qaStack.didSave(e1.id,to:chosenURL)
+    assertTrue(qaStack.entries.count == 1 && qaStack.entries.first?.savedURL == chosenURL, "Save As updates the existing preview")
+    qaStack.clearAll()
+    qaStack.didSave(e1.id,to:chosenURL)
+    assertTrue(qaStack.entries.isEmpty,"Saving cannot revive expired previews")
+    for screenshot in [false,true] {
+        for image in [false,true] {
+            for pdf in [false,true] {
+                var config = FinderMenuConfig()
+                config.enableScreenshotActions = screenshot
+                config.enableImageTools = image
+                config.enablePDFTools = pdf
+                let mixed = config.mediaActions(hasImages:true,hasPDFs:true)
+                assertTrue(mixed.image == image && mixed.merge == pdf && mixed.extract == pdf, "Independent Finder actions \(screenshot) \(image) \(pdf)")
+            }
+        }
+    }
+
     // 13d. Loupe annotation tool & PixelRulerEngine
     let loupeItem = AnnotationItem(tool: .loupe, startPoint: CGPoint(x: 20, y: 20), endPoint: CGPoint(x: 100, y: 100), lineWidth: 3)
     assertEqual(loupeItem.selectionHandles().count, 4, "Loupe exposes 4 corner handles")
@@ -752,7 +799,7 @@ func runAllTests() async throws {
 
     try checkStability(in: tmpDir, image: sampleImg)
     try checkRelease143(in: tmpDir, image: sampleImg)
-    print("\n🎉 All RightClickPro v1.4.3 core & regression tests PASSED!")
+    print("\n🎉 All RightClickPro v1.5.0 core & regression tests PASSED!")
 }
 
 @main

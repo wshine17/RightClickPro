@@ -42,6 +42,9 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         menu.addItem(makeItem("滚动长截图  (\(config.scrollingCaptureHotkey.displayString))", symbol: "arrow.up.and.down.text.horizontal") {
             ScrollingCaptureController.shared.startScrollingCapture()
         })
+        menu.addItem(makeItem("向上长截图", symbol: "arrow.up.to.line") {
+            ScrollingCaptureController.shared.startScrollingCapture(upward: true)
+        })
         menu.addItem(makeItem("区域 OCR / 二维码  (\(config.ocrCaptureHotkey.displayString))", symbol: "text.viewfinder") {
             ScreenshotOverlayController.shared.startCapture(mode: .ocrOnly)
         })
@@ -54,6 +57,9 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
             ScreenRecorderController.shared.startSelectionForRecording(format: .gif)
         })
         recSub.addItem(.separator())
+        recSub.addItem(makeItem("指定窗口录屏 MP4…", symbol: "macwindow") {
+            ScreenRecorderController.shared.startWindowRecording()
+        })
         recSub.addItem(makeItem("全屏录屏 MP4", symbol: "display") {
             ScreenRecorderController.shared.startFullScreenRecording(format: .mp4)
         })
@@ -112,8 +118,8 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         menu.addItem(.separator())
 
         // Screenshot history
-        ScreenshotHistoryStore.shared.load(config: config)
-        let historyItems = ScreenshotHistoryStore.shared.items.prefix(8)
+        let historyItems = ScreenshotHistoryStore.shared.menuSnapshot
+        ScreenshotHistoryStore.shared.refreshForMenu(config: config)
         let historyTitle = config.recordsHistory ? "最近截屏" : "最近截屏（已暂停记录）"
         let historySub = NSMenu(title: historyTitle)
         if historyItems.isEmpty {
@@ -125,8 +131,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
                 let entrySub = NSMenu(title: entry.displayTitle)
                 entrySub.addItem(makeItem("复制到剪贴板") {
                     if let cg = ScreenshotHistoryStore.shared.loadCGImage(for: entry) {
-                        let copied = ScreenCaptureEngine.copyImageToPasteboard(cg)
-                        ToastHUD.show(copied ? "已复制历史截图" : "复制失败，请重试或另存为")
+                        ScreenshotDeliveryService.shared.copyWithFeedback(cg, success: "已复制历史截图")
                     }
                 })
                 entrySub.addItem(makeItem("贴图置顶") {

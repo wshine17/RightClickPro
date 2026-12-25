@@ -47,6 +47,8 @@ public final class ScreenshotDeliveryService: @unchecked Sendable {
     public static let shared = ScreenshotDeliveryService()
 
     private let fileQueue = DispatchQueue(label: "com.local.RightClickPro.delivery.file")
+    private let pngQueue = DispatchQueue(label: "com.local.RightClickPro.delivery.png", qos: .userInitiated)
+    enum CopyOutcome { case copied, failed, superseded }
     private let stateLock = NSLock()
     private var clipboardSequence: UInt64 = 0
 
@@ -236,29 +238,52 @@ public final class ScreenshotDeliveryService: @unchecked Sendable {
             return
         }
 
-        var didCopy = alreadyCopied
-        var didRecordHistory = historyAlreadyRecorded
-
-        if plan.shouldCopy && !didCopy {
-            didCopy = copyWithSequenceGuard(image)
-            if !didCopy {
-                if plan.shouldSaveToFolder == nil {
-                    DispatchQueue.main.async {
+        if plan.shouldCopy && !alreadyCopied {
+            copyAsync(image) { outcome in
+                if outcome == .superseded && plan.shouldSaveToFolder == nil {
+                    // Preserve the image without changing another application's clipboard.
+                    if config.enableQuickAccessOverlay {
+                        QuickAccessOverlayController.shared.present(image: image)
+                        ToastHUD.show("剪贴板已有新内容，原截图可从预览取回")
+                    } else {
                         let alert = NSAlert()
-                        alert.messageText = "复制失败，截图仍在内存中"
-                        alert.addButton(withTitle: "重试")
+                        alert.messageText = "剪贴板已有新内容，是否另存这张截图？"
                         alert.addButton(withTitle: "另存为")
-                        alert.addButton(withTitle: "取消")
-                        switch alert.runModal() {
-                        case .alertFirstButtonReturn: self.deliver(image: image, intent: .explicitCopyOnly)
-                        case .alertSecondButtonReturn: self.presentSavePanel(image: image, config: config, recordHistory: false)
-                        default: break
+                        alert.addButton(withTitle: "放弃")
+                        if alert.runModal() == .alertFirstButtonReturn {
+                            self.presentSavePanel(image: image, config: config, recordHistory: false)
                         }
                     }
                     return
                 }
-                ToastHUD.show("复制失败，仍将尝试保存文件")
+                self.finishDelivery(image, config, plan, intent, outcome, historyAlreadyRecorded)
             }
+        } else {
+            finishDelivery(image, config, plan, intent, alreadyCopied ? .copied : nil, historyAlreadyRecorded)
+        }
+    }
+
+    private func finishDelivery(_ image: CGImage, _ config: ScreenshotConfig, _ plan: ScreenshotDeliveryPlan,
+                                _ intent: ScreenshotDeliveryIntent, _ outcome: CopyOutcome?, _ historyAlreadyRecorded: Bool) {
+        let didCopy = outcome == .copied
+        var didRecordHistory = historyAlreadyRecorded
+        if outcome == .failed {
+            if plan.shouldSaveToFolder == nil {
+                DispatchQueue.main.async {
+                    let alert = NSAlert()
+                    alert.messageText = "复制失败，截图仍在内存中"
+                    alert.addButton(withTitle: "重试")
+                    alert.addButton(withTitle: "另存为")
+                    alert.addButton(withTitle: "取消")
+                    switch alert.runModal() {
+                    case .alertFirstButtonReturn: self.deliver(image: image, intent: .explicitCopyOnly)
+                    case .alertSecondButtonReturn: self.presentSavePanel(image: image, config: config, recordHistory: false)
+                    default: break
+                    }
+                }
+                return
+            }
+            ToastHUD.show("复制失败，仍将尝试保存文件")
         }
 
         guard let folder = plan.shouldSaveToFolder else {
@@ -318,23 +343,47 @@ public final class ScreenshotDeliveryService: @unchecked Sendable {
         }
     }
 
-    private func copyWithSequenceGuard(_ image: CGImage) -> Bool {
-        stateLock.lock()
-        clipboardSequence += 1
-        let mySeq = clipboardSequence
-        stateLock.unlock()
-
-        let apply = { () -> Bool in
-            self.stateLock.lock()
-            let current = self.clipboardSequence
-            self.stateLock.unlock()
-            guard mySeq == current else { return false }
-            return ScreenCaptureEngine.copyImageToPasteboard(image)
+    // Serialize compression off the UI thread. A later copy, including one in
+    // another app, wins. Superseded captures still follow their file-save plan.
+    func copyAsync(_ image: CGImage, pasteboard: NSPasteboard = .general,
+                   completion: @escaping (CopyOutcome) -> Void) {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { self.copyAsync(image, pasteboard: pasteboard, completion: completion) }
+            return
         }
-        return Thread.isMainThread ? apply() : DispatchQueue.main.sync(execute: apply)
+        stateLock.lock()
+        clipboardSequence &+= 1
+        let ticket = clipboardSequence
+        stateLock.unlock()
+        let change = pasteboard.changeCount
+        let current = {
+            self.stateLock.lock()
+            defer { self.stateLock.unlock() }
+            return ticket == self.clipboardSequence
+        }
+        pngQueue.async {
+            let data = current() ? autoreleasepool { ScreenCaptureEngine.encodedPNG(image) } : nil
+            DispatchQueue.main.async {
+                guard current(), change == pasteboard.changeCount else { completion(.superseded); return }
+                guard let data else { completion(.failed); return }
+                completion(ScreenCaptureEngine.publishPNG(data, to: pasteboard) ? .copied : .failed)
+            }
+        }
     }
 
-    private func presentSavePanel(image: CGImage, config: ScreenshotConfig, recordHistory: Bool) {
+    func copyWithFeedback(_ image: CGImage, success: String) {
+        copyAsync(image) { outcome in
+            guard outcome != .superseded else { return }
+            ToastHUD.show(outcome == .copied ? success : "复制失败，请重试或另存为")
+        }
+    }
+
+    func savePreview(_ entry: QuickAccessEntry) {
+        let cfg = AppConfigStore.load().screenshot
+        presentSavePanel(image: entry.image, config: cfg, recordHistory: false, previewID: entry.id)
+    }
+
+    private func presentSavePanel(image: CGImage, config: ScreenshotConfig, recordHistory: Bool, previewID: UUID? = nil) {
         let panel = NSSavePanel()
         let defaultDir = URL(fileURLWithPath: AppConfigStore.expandTilde(config.saveDirectory))
         if FileManager.default.fileExists(atPath: defaultDir.path) {
@@ -377,11 +426,27 @@ public final class ScreenshotDeliveryService: @unchecked Sendable {
                     if config.showCompletionToast {
                         ToastHUD.show("已保存：\(finalURL.lastPathComponent)")
                     }
-                    QuickAccessOverlayController.shared.present(image: image, savedURL: finalURL)
+                    if let previewID {
+                        QuickAccessOverlayController.shared.didSave(previewID, to: finalURL)
+                    } else {
+                        QuickAccessOverlayController.shared.present(image: image, savedURL: finalURL)
+                    }
                 }
             } catch {
                 DispatchQueue.main.async {
-                    ToastHUD.show("保存失败：\(error.localizedDescription)", duration: 3.0)
+                    let alert = NSAlert()
+                    alert.messageText = "保存失败，截图仍在内存中"
+                    alert.informativeText = error.localizedDescription
+                    alert.addButton(withTitle: "重新另存为")
+                    alert.addButton(withTitle: "复制到剪贴板")
+                    alert.addButton(withTitle: "放弃")
+                    switch alert.runModal() {
+                    case .alertFirstButtonReturn:
+                        self.presentSavePanel(image: image, config: config, recordHistory: recordHistory, previewID: previewID)
+                    case .alertSecondButtonReturn:
+                        self.deliver(image: image, intent: .explicitCopyOnly)
+                    default: break
+                    }
                 }
             }
         }

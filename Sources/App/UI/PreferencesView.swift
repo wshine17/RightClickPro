@@ -484,6 +484,15 @@ private struct SaveAndPrivacyTab: View {
                 }
                 .disabled(!viewModel.config.screenshot.enableQuickAccessOverlay)
                 .onChange(of: viewModel.config.screenshot.quickAccessCorner) { _, _ in viewModel.save() }
+                Picker("闲置后关闭预览", selection: $viewModel.config.screenshot.quickAccessTimeout) {
+                    ForEach(ScreenshotConfig.previewTimeouts, id: \.self) { seconds in
+                        Text(seconds == 0 ? "永不" : seconds == 60 ? "1 分钟" : "\(seconds) 秒").tag(seconds)
+                    }
+                }
+                .disabled(!viewModel.config.screenshot.enableQuickAccessOverlay)
+                .onChange(of: viewModel.config.screenshot.quickAccessTimeout) { _, _ in viewModel.save() }
+                Text("每张预览单独计时。关闭预览不会删除文件或清空剪贴板。")
+                    .font(.caption).foregroundStyle(.secondary)
                 Picker("最多保留张数", selection: $viewModel.config.screenshot.quickAccessMaxItems) {
                     Text("最近 1 张").tag(1)
                     Text("最近 2 张").tag(2)
@@ -655,6 +664,10 @@ private struct HotkeysAndRecordingTab: View {
                 }
                 .onChange(of: viewModel.config.screenshot.recordingCountdownSeconds) { _, _ in viewModel.save() }
 
+                if #available(macOS 15.0, *) {
+                    Toggle("高亮鼠标点击（录入视频和 GIF）", isOn: $viewModel.config.screenshot.recordingHighlightClicks)
+                        .onChange(of: viewModel.config.screenshot.recordingHighlightClicks) { _, _ in viewModel.save() }
+                }
                 Toggle("录屏时包含鼠标指针", isOn: $viewModel.config.screenshot.recordingIncludeCursor)
                     .onChange(of: viewModel.config.screenshot.recordingIncludeCursor) { _, _ in viewModel.save() }
                 Toggle("MP4 录制系统声音", isOn: $viewModel.config.screenshot.recordingCaptureSystemAudio)
@@ -800,6 +813,9 @@ private struct FinderMenuSettingsTab: View {
             Section("截屏与图片联动") {
                 Toggle("在右键菜单显示「截屏 / 长截图 / 录屏 / 贴图 / 标注 / OCR」", isOn: $viewModel.config.finder.enableScreenshotActions)
                     .onChange(of: viewModel.config.finder.enableScreenshotActions) { _, _ in viewModel.save() }
+                Toggle("将截图和录屏收进子菜单", isOn: $viewModel.config.finder.groupCaptureActions)
+                    .disabled(!viewModel.config.finder.enableScreenshotActions)
+                    .onChange(of: viewModel.config.finder.groupCaptureActions) { _, _ in viewModel.save() }
                 Toggle("选中图片时显示「图片格式转换 (PNG/JPG/HEIC) 与生成 .icns」", isOn: $viewModel.config.finder.enableImageTools)
                     .onChange(of: viewModel.config.finder.enableImageTools) { _, _ in viewModel.save() }
                 Toggle("PDF 工具（图片合并转 PDF / PDF 转 PNG·JPG 图片）", isOn: $viewModel.config.finder.enablePDFTools)

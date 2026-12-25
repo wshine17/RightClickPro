@@ -28,11 +28,35 @@ public final class ImageStitcher {
     private var undo: [Tail] = []
     private var tail: Tail?
     private let maxTotalHeight: Int
+    private(set) var upward = false
+
+    // Normalize the input rows so both directions share the same overlap,
+    // fixed-edge, undo and height-limit logic. Invert once during composition.
+    private static func flipped(_ image: CGImage) -> CGImage? {
+        guard let ctx = context(image.width, image.height) else { return nil }
+        ctx.translateBy(x: 0, y: CGFloat(image.height))
+        ctx.scaleBy(x: 1, y: -1)
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        return ctx.makeImage()
+    }
+
+    @discardableResult
+    func setUpward(_ value: Bool) -> Bool {
+        guard value != upward else { return true }
+        guard strips.isEmpty else { return false }
+        if let old = tail {
+            guard let image = Self.flipped(old.image), let gray = GrayBuffer(from: image) else { return false }
+            tail = Tail(image: image, gray: gray, start: 0, height: old.height,
+                        top: 0, bottom: 0, bodyColumns: old.bodyColumns)
+        }
+        upward = value
+        return true
+    }
     public var width: Int { tail?.image.width ?? 0 }
     public var bodyColumns: Range<Int> { tail?.bodyColumns ?? 0..<0 }
     public var totalHeight: Int { tail?.height ?? 0 }
-    public var headerHeight: Int { tail?.top ?? 0 }
-    public var footerHeight: Int { tail?.bottom ?? 0 }
+    public var headerHeight: Int { (upward ? tail?.bottom : tail?.top) ?? 0 }
+    public var footerHeight: Int { (upward ? tail?.top : tail?.bottom) ?? 0 }
     public var bodyHeight: Int { totalHeight - headerHeight - footerHeight }
     public var frameCount: Int { tail == nil ? 0 : strips.count + 1 }
     public var canUndoLastAppend: Bool { !undo.isEmpty }
@@ -57,7 +81,8 @@ public final class ImageStitcher {
     }
 
     @discardableResult
-    public func appendFrame(_ frame: CGImage) -> StitchStepResult {
+    public func appendFrame(_ input: CGImage) -> StitchStepResult {
+        guard let frame = upward ? Self.flipped(input) : input else { return .mismatch }
         let h = frame.height
         guard frame.width >= 16, h >= 48 else { return .mismatch }
         guard !atLimit, h <= maxTotalHeight else { return .maxHeightReached }
@@ -123,7 +148,7 @@ public final class ImageStitcher {
     }
 
     public func composeFinalImage(trimSidebar: Bool = true) -> CGImage? {
-        if strips.isEmpty { return tail?.image }
+        if strips.isEmpty && !upward { return tail?.image }
         let columns = trimSidebar ? bodyColumns : 0..<width
         return compose(columns.count, totalHeight, columns: columns)
     }
@@ -139,6 +164,10 @@ public final class ImageStitcher {
         guard let tail, let ctx = Self.context(w,h),
               let rest = tail.image.cropping(to: CGRect(x: 0, y: tail.start, width: width, height: tail.image.height-tail.start))
         else { return nil }
+        if upward {
+            ctx.translateBy(x: 0, y: CGFloat(h))
+            ctx.scaleBy(x: 1, y: -1)
+        }
         let scaleX = CGFloat(w) / CGFloat(columns.count)
         let left = -CGFloat(columns.lowerBound) * scaleX
         var cursor = 0

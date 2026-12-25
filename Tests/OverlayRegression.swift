@@ -1,4 +1,5 @@
 import AppKit
+import ScreenCaptureKit
 
 // Runs in a macOS GUI session. No desktop pixels, global events or system clipboard.
 @MainActor
@@ -9,6 +10,47 @@ func checkOverlayWindow() async {
     let back = CGRect(x: 40, y: 20, width: 800, height: 530)
     let display = CapturedDisplay(displayID: 1, screenFrame: bounds, scale: 1,
         image: makeTestImageWithText("TEST", width: 1000, height: 640))
+    let recordingRegion = ScreenRecorderController.videoConfiguration(region: front, cursor: true, highlight: false)
+    let recordingWindow = ScreenRecorderController.videoConfiguration(region: nil, cursor: false, highlight: true)
+    assertTrue(recordingRegion.sourceRect == front && recordingRegion.showsCursor, "Region recording keeps the exact selected crop")
+    assertTrue(recordingWindow.ignoreShadowsSingleWindow && recordingWindow.preservesAspectRatio && recordingWindow.scalesToFit,
+               "Window capture preserves proportions and excludes shadow")
+    if #available(macOS 15.0, *) {
+        assertTrue(recordingWindow.showMouseClicks && !recordingWindow.showsCursor && !recordingRegion.showMouseClicks &&
+                   recordingWindow.pixelFormat == kCVPixelFormatType_32BGRA, "Mouse clicks are independent of cursor visibility")
+    }
+    let privateBoard = NSPasteboard.withUniqueName()
+    defer { privateBoard.releaseGlobally() }
+    let service = ScreenshotDeliveryService.shared
+    var writes: [ScreenshotDeliveryService.CopyOutcome] = []
+    service.copyAsync(display.image, pasteboard: privateBoard) { writes.append($0) }
+    let small = StitchRegression.viewport(.article,0)
+    service.copyAsync(small, pasteboard: privateBoard) { writes.append($0) }
+    for _ in 0..<400 where writes.count < 2 { try? await Task.sleep(nanoseconds: 5_000_000) }
+    assertEqual(writes, [.superseded, .copied], "Rapid async copies publish the latest image only")
+    assertTrue(privateBoard.data(forType:.png) != nil, "Async copy published PNG")
+    service.copyAsync(display.image, pasteboard: privateBoard) { writes.append($0) }
+    privateBoard.clearContents()
+    privateBoard.setString("later text", forType:.string)
+    for _ in 0..<400 where writes.count < 3 { try? await Task.sleep(nanoseconds: 5_000_000) }
+    assertTrue(writes.count == 3 && writes.last == .superseded && privateBoard.string(forType:.string) == "later text",
+               "A more recent external copy wins")
+    let sampleBar = ScreenshotToolbarView(onScroll: {})
+    assertTrue(sampleBar.frame.width <= 640, "Compact capture toolbar fits 640 pt")
+    for isReview in [false, true] {
+        let editor = ImageAnnotatorWindowController(cgImage:small,sourceURL:nil,reviewCompletion:isReview ? { _ in } : nil)
+        let win = editor.window!, host = win.contentView!
+        defer { win.close() }
+        let bar = host.subviews.compactMap { $0 as? ScreenshotToolbarView }.first!
+        for width: CGFloat in [820,700,640] {
+            win.setContentSize(CGSize(width:width,height:500))
+            host.layoutSubtreeIfNeeded()
+            let buttons = (bar.subviews.first as! NSStackView).arrangedSubviews.compactMap { $0 as? NSButton }
+            let clipped = buttons.filter { !host.bounds.contains($0.convert($0.bounds,to:host)) }
+            print("Editor",isReview,"width",width,"toolbar",bar.frame.width,"clipped",clipped.count)
+            assertTrue(clipped.isEmpty && buttons.count >= 10,"No clipped editor controls at \(width)")
+        }
+    }
     var chosen: CGRect?
     let win = OverlayWindow(sessionID: 1, display: display, windowRects: [front,back],
         lastSelectionGlobalRect: nil, saveDirectory: nil, mode: .regionCallback,
@@ -19,6 +61,32 @@ func checkOverlayWindow() async {
     func event(_ type: NSEvent.EventType, _ x: Int, _ y: Int) -> NSEvent {
         NSEvent.mouseEvent(with: type, location: CGPoint(x: x, y: y), modifierFlags: [], timestamp: 1,
             windowNumber: win.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+    }
+    for key: UInt16 in [36, 76] {
+        var deliveries = [CGSize]()
+        var finished: CGRect?
+        let capture = OverlayWindow(sessionID: 31, display: display, windowRects: [],
+            lastSelectionGlobalRect: nil, saveDirectory: nil, mode: .interactive,
+            deliver: { image, _, _ in deliveries.append(CGSize(width: image.width, height: image.height)) },
+            onRegionSelected: { _,_ in }, onFinish: { finished = $0 })
+        defer { capture.close() }
+        let surface = capture.contentView!.subviews.first!
+        func enter(_ repeating: Bool = false) {
+            capture.sendEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 2,
+                windowNumber: capture.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r",
+                isARepeat: repeating, keyCode: key)!)
+        }
+        surface.mouseDown(with: event(.leftMouseDown, 80, 90))
+        surface.mouseDragged(with: event(.leftMouseDragged, 350, 240))
+        enter()
+        assertTrue(deliveries.isEmpty, "Return ignores unfinished drag")
+        surface.mouseUp(with: event(.leftMouseUp, 380, 290))
+        capture.makeFirstResponder(nil)
+        enter(true)
+        assertTrue(deliveries.isEmpty, "Holding Return does not repeat capture")
+        enter()
+        assertEqual(finished, CGRect(x: 80, y: 90, width: 300, height: 200), "Return confirms final selection \(key)")
+        assertEqual(deliveries, [CGSize(width: 300, height: 200)], "Window delivers exactly once without canvas focus \(key)")
     }
     view.mouseMoved(with: event(.mouseMoved, 600, 350))
     view.mouseDown(with: event(.leftMouseDown, 140, 120))

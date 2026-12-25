@@ -290,6 +290,7 @@ public struct ScreenshotConfig: Codable, Equatable, Sendable {
     public var recordingFPS: Int
     public var recordingCountdownSeconds: Int
     public var recordingIncludeCursor: Bool
+    public var recordingHighlightClicks: Bool
     public var recordingCaptureSystemAudio: Bool
     public var recordingCaptureMicrophone: Bool
     public var gifFPS: Int
@@ -312,6 +313,8 @@ public struct ScreenshotConfig: Codable, Equatable, Sendable {
     public var enableQuickAccessOverlay: Bool
     public var quickAccessCorner: QuickAccessCorner
     public var quickAccessMaxItems: Int
+    public static let previewTimeouts = [10, 15, 20, 30, 60, 0]
+    public var quickAccessTimeout: Int
     public var captureWindowWithShadow: Bool
 
     public init(
@@ -342,6 +345,7 @@ public struct ScreenshotConfig: Codable, Equatable, Sendable {
         recordingFPS: Int = 30,
         recordingCountdownSeconds: Int = 0,
         recordingIncludeCursor: Bool = true,
+        recordingHighlightClicks: Bool = false,
         recordingCaptureSystemAudio: Bool = false,
         recordingCaptureMicrophone: Bool = false,
         gifFPS: Int = 10,
@@ -356,6 +360,7 @@ public struct ScreenshotConfig: Codable, Equatable, Sendable {
         enableQuickAccessOverlay: Bool = true,
         quickAccessCorner: QuickAccessCorner = .bottomRight,
         quickAccessMaxItems: Int = 5,
+        quickAccessTimeout: Int = 60,
         captureWindowWithShadow: Bool = true
     ) {
         self.saveMode = saveMode
@@ -385,6 +390,7 @@ public struct ScreenshotConfig: Codable, Equatable, Sendable {
         self.recordingFPS = recordingFPS
         self.recordingCountdownSeconds = recordingCountdownSeconds
         self.recordingIncludeCursor = recordingIncludeCursor
+        self.recordingHighlightClicks = recordingHighlightClicks
         self.recordingCaptureSystemAudio = recordingCaptureSystemAudio
         self.recordingCaptureMicrophone = recordingCaptureMicrophone
         self.gifFPS = gifFPS
@@ -399,6 +405,7 @@ public struct ScreenshotConfig: Codable, Equatable, Sendable {
         self.enableQuickAccessOverlay = enableQuickAccessOverlay
         self.quickAccessCorner = quickAccessCorner
         self.quickAccessMaxItems = max(1, min(5, quickAccessMaxItems))
+        self.quickAccessTimeout = Self.previewTimeouts.contains(quickAccessTimeout) ? quickAccessTimeout : 60
         self.captureWindowWithShadow = captureWindowWithShadow
     }
 
@@ -439,6 +446,7 @@ public struct ScreenshotConfig: Codable, Equatable, Sendable {
         self.recordingFPS = try c.decodeIfPresent(Int.self, forKey: .recordingFPS) ?? 30
         self.recordingCountdownSeconds = try c.decodeIfPresent(Int.self, forKey: .recordingCountdownSeconds) ?? 0
         self.recordingIncludeCursor = try c.decodeIfPresent(Bool.self, forKey: .recordingIncludeCursor) ?? true
+        self.recordingHighlightClicks = try c.decodeIfPresent(Bool.self, forKey: .recordingHighlightClicks) ?? false
         self.recordingCaptureSystemAudio = try c.decodeIfPresent(Bool.self, forKey: .recordingCaptureSystemAudio) ?? false
         self.recordingCaptureMicrophone = try c.decodeIfPresent(Bool.self, forKey: .recordingCaptureMicrophone) ?? false
         self.gifFPS = try c.decodeIfPresent(Int.self, forKey: .gifFPS) ?? 10
@@ -453,6 +461,8 @@ public struct ScreenshotConfig: Codable, Equatable, Sendable {
         self.ocrFormatMode = try c.decodeIfPresent(OCRTextFormatMode.self, forKey: .ocrFormatMode) ?? .preserveLayout
         self.hideMenuBarIcon = try c.decodeIfPresent(Bool.self, forKey: .hideMenuBarIcon) ?? false
         self.enableQuickAccessOverlay = try c.decodeIfPresent(Bool.self, forKey: .enableQuickAccessOverlay) ?? true
+        let timeout = try c.decodeIfPresent(Int.self, forKey: .quickAccessTimeout) ?? 60
+        self.quickAccessTimeout = Self.previewTimeouts.contains(timeout) ? timeout : 60
         self.quickAccessCorner = try c.decodeIfPresent(QuickAccessCorner.self, forKey: .quickAccessCorner) ?? .bottomRight
         self.quickAccessMaxItems = max(1, min(5, try c.decodeIfPresent(Int.self, forKey: .quickAccessMaxItems) ?? 5))
         self.captureWindowWithShadow = try c.decodeIfPresent(Bool.self, forKey: .captureWindowWithShadow) ?? true
@@ -555,7 +565,11 @@ public struct CustomScriptActionItem: Codable, Equatable, Identifiable, Sendable
 }
 
 public struct FinderMenuConfig: Codable, Equatable, Sendable {
+    func mediaActions(hasImages: Bool, hasPDFs: Bool) -> (image: Bool, merge: Bool, extract: Bool) {
+        (hasImages && enableImageTools, hasImages && enablePDFTools, hasPDFs && enablePDFTools)
+    }
     public var enableScreenshotActions: Bool
+    public var groupCaptureActions: Bool
     public var enableNewFile: Bool
     public var enableCopyPathAndName: Bool
     public var enableCutAndPaste: Bool
@@ -581,6 +595,7 @@ public struct FinderMenuConfig: Codable, Equatable, Sendable {
 
     public init(
         enableScreenshotActions: Bool = true,
+        groupCaptureActions: Bool = true,
         enableNewFile: Bool = true,
         enableCopyPathAndName: Bool = true,
         enableCutAndPaste: Bool = true,
@@ -603,6 +618,7 @@ public struct FinderMenuConfig: Codable, Equatable, Sendable {
         customScripts: [CustomScriptActionItem] = []
     ) {
         self.enableScreenshotActions = enableScreenshotActions
+        self.groupCaptureActions = groupCaptureActions
         self.enableNewFile = enableNewFile
         self.enableCopyPathAndName = enableCopyPathAndName
         self.enableCutAndPaste = enableCutAndPaste
@@ -628,6 +644,7 @@ public struct FinderMenuConfig: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.enableScreenshotActions = try c.decodeIfPresent(Bool.self, forKey: .enableScreenshotActions) ?? true
+        self.groupCaptureActions = try c.decodeIfPresent(Bool.self, forKey: .groupCaptureActions) ?? true
         self.enableNewFile = try c.decodeIfPresent(Bool.self, forKey: .enableNewFile) ?? true
         self.enableCopyPathAndName = try c.decodeIfPresent(Bool.self, forKey: .enableCopyPathAndName) ?? true
         self.enableCutAndPaste = try c.decodeIfPresent(Bool.self, forKey: .enableCutAndPaste) ?? true

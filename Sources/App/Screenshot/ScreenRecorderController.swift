@@ -305,7 +305,7 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
     private var isStarting = false
     private var stop = RecordingStop()
     private var isStopping: Bool { stop.pending }
-    private var preparingFullScreen = false
+    private var preparingTarget = false
     private var currentFormat: RecordingFormat = .mp4
     private var outputURL: URL?
 
@@ -349,7 +349,7 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
 
     public func startSelectionForRecording(format: RecordingFormat? = nil, saveDirectory: URL? = nil) {
         stateLock.lock()
-        let busy = isRecording || isStarting || isStopping || countdown.pending || preparingFullScreen
+        let busy = isRecording || isStarting || isStopping || countdown.pending || preparingTarget
         stateLock.unlock()
         if busy {
             ToastHUD.show("当前正在录屏中，请先停止")
@@ -359,30 +359,30 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
         ScreenshotOverlayController.shared.startRegionSelection(
             hint: "框选录屏区域（\(chosenFormat.displayName)）· F 全屏 · Esc 取消"
         ) { [weak self] display, localRect in
-            self?.scheduleBeginRecording(display: display, localRect: localRect, format: chosenFormat, saveDirectory: saveDirectory)
+            self?.scheduleBeginRecording(display: Target(display), localRect: localRect, format: chosenFormat, saveDirectory: saveDirectory)
         }
     }
 
     public func startFullScreenRecording(format: RecordingFormat? = nil, saveDirectory: URL? = nil) {
         stateLock.lock()
-        let busy = isRecording || isStarting || isStopping || countdown.pending || preparingFullScreen
+        let busy = isRecording || isStarting || isStopping || countdown.pending || preparingTarget
         stateLock.unlock()
         if busy {
             ToastHUD.show("当前正在录屏中，请先停止")
             return
         }
         let chosenFormat = format ?? AppConfigStore.load().screenshot.recordingFormat
-        preparingFullScreen = true
+        preparingTarget = true
         Task { @MainActor in
-            defer { self.preparingFullScreen = false }
+            defer { self.preparingTarget = false }
             do {
-                let displays = try await ScreenCaptureEngine.captureAllDisplays()
+                let displays = try await ScreenCaptureEngine.captureAllDisplays(onlyUnderPointer: true)
                 let mouseLoc = NSEvent.mouseLocation
                 guard let target = displays.first(where: { $0.screenFrame.contains(mouseLoc) }) ?? displays.first else {
                     return
                 }
                 let localRect = CGRect(origin: .zero, size: target.screenFrame.size)
-                self.scheduleBeginRecording(display: target, localRect: localRect, format: chosenFormat, saveDirectory: saveDirectory)
+                self.scheduleBeginRecording(display: Target(target), localRect: localRect, format: chosenFormat, saveDirectory: saveDirectory)
             } catch {
                 if case ScreenCaptureError.permissionDenied = error {
                     ScreenshotOverlayController.shared.showPermissionAlertPublic()
@@ -393,7 +393,70 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
         }
     }
 
-    private func scheduleBeginRecording(display: CapturedDisplay, localRect: CGRect, format: RecordingFormat, saveDirectory: URL?) {
+    private struct Target {
+        let displayID: CGDirectDisplayID
+        let screenFrame: CGRect
+        let scale: CGFloat
+        let window: (id: CGWindowID, pid: pid_t)?
+
+        init(_ display: CapturedDisplay) {
+            displayID = display.displayID
+            screenFrame = display.screenFrame
+            scale = display.scale
+            window = nil
+        }
+
+        init(window: SCWindow, owner: SCRunningApplication) {
+            displayID = kCGNullDirectDisplay
+            screenFrame = CoordinateMath.quartzToAppKit(window.frame, primaryScreenHeight: ScreenCaptureEngine.primaryScreenHeight())
+            scale = max(1, CGFloat(SCContentFilter(desktopIndependentWindow: window).pointPixelScale))
+            self.window = (window.windowID, owner.processID)
+        }
+    }
+
+    func startWindowRecording() {
+        stateLock.lock()
+        let busy = isRecording || isStarting || isStopping || countdown.pending || preparingTarget
+        if !busy { preparingTarget = true }
+        stateLock.unlock()
+        guard !busy else { ToastHUD.show("已有录制任务"); return }
+        Task { @MainActor in
+            defer { self.preparingTarget = false }
+            guard ScreenCaptureEngine.hasScreenRecordingPermission() else {
+                ScreenshotOverlayController.shared.showPermissionAlertPublic()
+                return
+            }
+            do {
+                let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+                let windows = content.windows.filter { w in
+                    guard let owner = w.owningApplication else { return false }
+                    return owner.processID != ProcessInfo.processInfo.processIdentifier && w.windowLayer == 0 &&
+                        w.isOnScreen && w.frame.width >= 64 && w.frame.height >= 64
+                }.sorted { ($0.owningApplication?.applicationName ?? "") < ($1.owningApplication?.applicationName ?? "") }
+                guard !windows.isEmpty else { ToastHUD.show("没有可录制的窗口"); return }
+                let picker = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 390, height: 28))
+                for (i, window) in windows.enumerated() {
+                    let title = window.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let label = title.isEmpty ? "无标题窗口" : title
+                    picker.addItem(withTitle: "\(i + 1). \(window.owningApplication?.applicationName ?? "") · \(label)  (\(Int(window.frame.width))×\(Int(window.frame.height)))")
+                }
+                let alert = NSAlert()
+                alert.messageText = "选择要录制的窗口"
+                alert.informativeText = "仅录制所选窗口的画面。声音按「快捷键与录屏」设置采集，音频范围可能超出该窗口。"
+                alert.accessoryView = picker
+                alert.addButton(withTitle: "开始录制 MP4")
+                alert.addButton(withTitle: "取消")
+                NSApp.activate(ignoringOtherApps: true)
+                guard alert.runModal() == .alertFirstButtonReturn, windows.indices.contains(picker.indexOfSelectedItem) else { return }
+                let window = windows[picker.indexOfSelectedItem]
+                guard let owner = window.owningApplication else { return }
+                let target = Target(window: window, owner: owner)
+                self.scheduleBeginRecording(display: target, localRect: CGRect(origin: .zero, size: target.screenFrame.size), format: .mp4, saveDirectory: nil)
+            } catch { ToastHUD.show("无法列出可录制窗口：\(error.localizedDescription)") }
+        }
+    }
+
+    private func scheduleBeginRecording(display: Target, localRect: CGRect, format: RecordingFormat, saveDirectory: URL?) {
         let config = AppConfigStore.load().screenshot
         let countdown = max(0, config.recordingCountdownSeconds)
         if countdown > 0 {
@@ -406,7 +469,7 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
         }
     }
 
-    private func beginRecording(display: CapturedDisplay, localRect: CGRect, format: RecordingFormat, saveDirectory: URL?) {
+    private func beginRecording(display: Target, localRect: CGRect, format: RecordingFormat, saveDirectory: URL?) {
         stateLock.lock()
         guard !isRecording && !isStarting && !isStopping else {
             stateLock.unlock()
@@ -469,6 +532,7 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
                     targetURL: targetURL,
                     fps: config.recordingFPS,
                     includeCursor: config.recordingIncludeCursor,
+                    highlightClicks: config.recordingHighlightClicks,
                     captureSystemAudio: wantSystemAudio,
                     captureMic: wantMic
                 )
@@ -479,7 +543,7 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
                     width: localRect.width,
                     height: localRect.height
                 )
-                self.showRecordingChrome(globalRect: globalRect, format: format)
+                self.showRecordingChrome(globalRect: globalRect, format: format, showBorder: display.window == nil)
                 self.startUITimer(watchDirectory: dir)
                 if config.playSound { ScreenCaptureEngine.playCaptureSound() }
             } catch {
@@ -498,34 +562,56 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
         videoCount > 0 && audioCount >= requiredAudio && writtenAudio >= requiredAudio
     }
 
+    static func videoConfiguration(region: CGRect?, cursor: Bool, highlight: Bool) -> SCStreamConfiguration {
+        let cfg = SCStreamConfiguration()
+        cfg.pixelFormat = kCVPixelFormatType_32BGRA
+        cfg.showsCursor = cursor
+        if #available(macOS 15.0, *) { cfg.showMouseClicks = highlight }
+        if let region {
+            cfg.sourceRect = region
+        } else {
+            cfg.ignoreShadowsSingleWindow = true
+            cfg.preservesAspectRatio = true
+            cfg.scalesToFit = true
+        }
+        return cfg
+    }
+
     private func startSCStream(
-        display: CapturedDisplay,
+        display: Target,
         quartzLocal: CGRect,
         dims: (width: Int, height: Int),
         format: RecordingFormat,
         targetURL: URL,
         fps: Int,
         includeCursor: Bool,
+        highlightClicks: Bool,
         captureSystemAudio: Bool,
         captureMic: Bool
     ) async throws {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        guard let scDisplay = Self.selectedDisplay(display.displayID, in: content.displays, by: \.displayID),
-              CGDisplayBounds(display.displayID).size == display.screenFrame.size else {
-            throw NSError(domain: "ScreenRecorder", code: 10, userInfo: [NSLocalizedDescriptionKey: "目标显示器已断开或分辨率已变化，请重新框选"])
+        let streamCfg = Self.videoConfiguration(region: display.window == nil ? quartzLocal : nil,
+                                                cursor: includeCursor, highlight: highlightClicks)
+        let filter: SCContentFilter
+        if let selected = display.window {
+            guard let window = content.windows.first(where: {
+                $0.windowID == selected.id && $0.owningApplication?.processID == selected.pid && $0.isOnScreen
+            }) else {
+                throw NSError(domain: "ScreenRecorder", code: 11, userInfo: [NSLocalizedDescriptionKey: "目标窗口已关闭或不可见，请重新选择"])
+            }
+            filter = SCContentFilter(desktopIndependentWindow: window)
+        } else {
+            guard let scDisplay = Self.selectedDisplay(display.displayID, in: content.displays, by: \.displayID),
+                  CGDisplayBounds(display.displayID).size == display.screenFrame.size else {
+                throw NSError(domain: "ScreenRecorder", code: 10, userInfo: [NSLocalizedDescriptionKey: "目标显示器已断开或分辨率已变化，请重新框选"])
+            }
+            let own = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
+            filter = SCContentFilter(display: scDisplay, excludingApplications: own, exceptingWindows: [])
         }
-        let ownPID = ProcessInfo.processInfo.processIdentifier
-        let excludedApps = content.applications.filter { $0.processID == ownPID }
-        let filter = SCContentFilter(display: scDisplay, excludingApplications: excludedApps, exceptingWindows: [])
-
-        let streamCfg = SCStreamConfiguration()
-        streamCfg.sourceRect = quartzLocal
         streamCfg.width = dims.width
         streamCfg.height = dims.height
         let targetFPS = (format == .gif) ? Int(self.gifFPS) : max(15, min(60, fps))
         streamCfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(targetFPS))
-        streamCfg.showsCursor = includeCursor
-        streamCfg.pixelFormat = kCVPixelFormatType_32BGRA
         streamCfg.queueDepth = 5
         streamCfg.capturesAudio = captureSystemAudio
         if captureSystemAudio {
@@ -1015,12 +1101,14 @@ public final class ScreenRecorderController: NSObject, @unchecked Sendable {
 
     // MARK: - Chrome Windows
 
-    private func showRecordingChrome(globalRect: CGRect, format: RecordingFormat) {
+    private func showRecordingChrome(globalRect: CGRect, format: RecordingFormat, showBorder: Bool) {
         hideRecordingChrome()
 
-        let border = RecordingBorderWindow(targetRect: globalRect)
-        border.orderFrontRegardless()
-        borderWindow = border
+        if showBorder {
+            let border = RecordingBorderWindow(targetRect: globalRect)
+            border.orderFrontRegardless()
+            borderWindow = border
+        }
 
         let bar = RecordingControlBarWindow(
             near: globalRect,

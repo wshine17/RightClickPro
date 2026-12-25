@@ -7,14 +7,16 @@ import Foundation
 public struct QuickAccessEntry: Identifiable {
     public let id: UUID
     public let image: CGImage
-    public let savedURL: URL?
+    public fileprivate(set) var savedURL: URL?
     public let capturedAt: Date
+    fileprivate var lastActivity: Date
 
     public init(id: UUID = UUID(), image: CGImage, savedURL: URL? = nil, capturedAt: Date = Date()) {
         self.id = id
         self.image = image
         self.savedURL = savedURL
         self.capturedAt = capturedAt
+        self.lastActivity = capturedAt
     }
 }
 
@@ -51,6 +53,15 @@ public struct QuickAccessStackModel {
     public mutating func push(_ entry: QuickAccessEntry, maxItems: Int) {
         let cap = max(1, min(5, maxItems))
         entries.insert(entry, at: 0)
+        // Keep the newest capture even when it alone exceeds the pixel budget.
+        var bytes = 0
+        for (index, item) in entries.enumerated() {
+            bytes += item.image.bytesPerRow * item.image.height
+            if index > 0 && bytes > 192 * 1024 * 1024 {
+                entries.removeSubrange(index...)
+                break
+            }
+        }
         if entries.count > cap {
             entries.removeLast(entries.count - cap)
         }
@@ -61,6 +72,27 @@ public struct QuickAccessStackModel {
         if entries.count > cap {
             entries.removeLast(entries.count - cap)
         }
+    }
+
+    mutating func didSave(_ id: UUID, to url: URL) {
+        guard let i = entries.firstIndex(where: { $0.id == id }) else { return }
+        entries[i].savedURL = url
+        touch(id)
+    }
+
+    mutating func touch(_ id: UUID, now: Date = Date()) {
+        guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
+        entries[index].lastActivity = now
+    }
+
+    mutating func expire(timeout: Int, now: Date = Date()) {
+        guard timeout > 0 else { return }
+        entries.removeAll { now.timeIntervalSince($0.lastActivity) >= Double(timeout) }
+    }
+
+    func nextExpiry(timeout: Int) -> Date? {
+        guard timeout > 0 else { return nil }
+        return entries.map(\.lastActivity).min()?.addingTimeInterval(Double(timeout))
     }
 
     public mutating func remove(id: UUID) {
@@ -79,6 +111,29 @@ public final class QuickAccessOverlayController: NSObject {
 
     private var stack = QuickAccessStackModel()
     private var panel: QuickAccessPanel?
+    private var expiryTimer: Timer?
+    private var draggingID: UUID?
+
+    private func scheduleExpiry(_ config: ScreenshotConfig) {
+        expiryTimer?.invalidate()
+        expiryTimer = nil
+        guard draggingID == nil, let deadline = stack.nextExpiry(timeout: config.quickAccessTimeout) else { return }
+        let timer = Timer(fire: deadline, interval: 0, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            let cfg = AppConfigStore.load().screenshot
+            let count = self.stack.entries.count
+            self.stack.expire(timeout: cfg.quickAccessTimeout)
+            if self.stack.entries.count != count {
+                self.rebuildUI(config: cfg)
+            } else {
+                // Activity can move a deadline forward without allocating a timer on every mouse move.
+                self.scheduleExpiry(cfg)
+            }
+        }
+        expiryTimer = timer
+        RunLoop.main.add(timer, forMode: .default)
+    }
+
     private let cardWidth: CGFloat = 224
     private let cardHeight: CGFloat = 152
     private let cardSpacing: CGFloat = 10
@@ -125,18 +180,28 @@ public final class QuickAccessOverlayController: NSObject {
         }
     }
 
+    func didSave(_ id: UUID, to url: URL) {
+        guard stack.entries.contains(where: { $0.id == id }) else { return }
+        stack.didSave(id, to: url)
+        rebuildUI(config: AppConfigStore.load().screenshot)
+    }
+
     public func clearAll() {
         stack.clearAll()
         closePanel()
     }
 
     private func closePanel() {
+        expiryTimer?.invalidate()
+        expiryTimer = nil
+        draggingID = nil
         panel?.orderOut(nil)
         panel?.close()
         panel = nil
     }
 
     private func rebuildUI(config: ScreenshotConfig) {
+        scheduleExpiry(config)
         let entries = stack.entries
         guard !entries.isEmpty else {
             closePanel()
@@ -161,6 +226,8 @@ public final class QuickAccessOverlayController: NSObject {
 
         if panel == nil {
             let p = QuickAccessPanel(contentRect: frame)
+            p.acceptsMouseMovedEvents = true
+            p.onActivity = { [weak self] id in self?.stack.touch(id) }
             panel = p
         }
         guard let panel = panel else { return }
@@ -176,8 +243,7 @@ public final class QuickAccessOverlayController: NSObject {
                 displayIndex: idx + 1,
                 frame: NSRect(x: 0, y: y, width: cardWidth, height: effectiveCardHeight),
                 onCopy: {
-                    let copied = ScreenCaptureEngine.copyImageToPasteboard(entry.image)
-                    ToastHUD.show(copied ? "已复制第 #\(idx + 1) 张截图" : "复制失败，请重试或另存为")
+                    ScreenshotDeliveryService.shared.copyWithFeedback(entry.image, success: "已复制第 #\(idx + 1) 张截图")
                 },
                 onPin: {
                     PinWindowManager.shared.pin(cgImage: entry.image)
@@ -195,12 +261,18 @@ public final class QuickAccessOverlayController: NSObject {
                     OCRResultWindowController.handleOCRRequest(cgImage: entry.image)
                 },
                 onSave: {
-                    ScreenshotDeliveryService.shared.deliver(image: entry.image, intent: .explicitSaveAs)
+                    ScreenshotDeliveryService.shared.savePreview(entry)
                 },
                 onClose: {
                     self.removeEntry(id: entry.id)
                 }
             )
+            card.onDrag = { [weak self] active in
+                guard let self else { return }
+                self.draggingID = active ? entry.id : nil
+                self.stack.touch(entry.id)
+                self.scheduleExpiry(AppConfigStore.load().screenshot)
+            }
             container.addSubview(card)
         }
 
@@ -237,6 +309,19 @@ public final class QuickAccessOverlayController: NSObject {
 }
 
 private final class QuickAccessPanel: NSPanel {
+    var onActivity: ((UUID) -> Void)?
+
+    override func sendEvent(_ event: NSEvent) {
+        if [.mouseMoved, .leftMouseDown, .leftMouseUp, .rightMouseDown].contains(event.type),
+           let container = contentView,
+           let card = container.subviews.compactMap({ $0 as? QuickAccessCardView }).first(where: {
+               $0.frame.contains(container.convert(event.locationInWindow, from: nil))
+           }) {
+            onActivity?(card.entry.id)
+        }
+        super.sendEvent(event)
+    }
+
     init(contentRect: NSRect) {
         super.init(
             contentRect: contentRect,
@@ -256,7 +341,8 @@ private final class QuickAccessPanel: NSPanel {
 }
 
 private final class QuickAccessCardView: NSView, NSDraggingSource {
-    private let entry: QuickAccessEntry
+    let entry: QuickAccessEntry
+    var onDrag: ((Bool) -> Void)?
     private var dragStartPoint: NSPoint?
 
     init(
@@ -350,7 +436,12 @@ private final class QuickAccessCardView: NSView, NSDraggingSource {
         let item = NSDraggingItem(pasteboardWriter: QuickAccessDrag.writer(for: entry))
         let img = NSImage(cgImage: entry.image, size: NSSize(width: entry.image.width, height: entry.image.height))
         item.setDraggingFrame(bounds.insetBy(dx: 10, dy: 24), contents: img)
+        onDrag?(true)
         beginDraggingSession(with: [item], event: event, source: self)
+    }
+
+    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        onDrag?(false)
     }
 
     func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
